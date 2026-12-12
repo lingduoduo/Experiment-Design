@@ -48,43 +48,59 @@ def check_code(code):
     return tree
 
 
-def _worker(connection, code, frame, columns):
+def _execute(program, frame, columns):
+    namespace = {"__builtins__": _BUILTINS, "pd": pd, "np": np,
+                 "df": frame.copy(deep=True), "out": pd.DataFrame(index=frame.index)}
+    exec(program, namespace)
+    result = namespace["out"]
+    if not isinstance(result, pd.DataFrame) or not result.index.equals(frame.index):
+        raise ValueError("out must be a DataFrame preserving input rows and index")
+    if list(result.columns) != list(columns):
+        raise ValueError("out columns must match rule IDs in their original order")
+    if result.isna().any().any() or not all(pd.api.types.is_numeric_dtype(t) for t in result.dtypes):
+        raise ValueError("rule outputs must be nonmissing numeric binary values")
+    if not result.isin([0, 1]).all().all():
+        raise ValueError("rule outputs must be binary (0 or 1)")
+    return result.astype(float)
+
+
+def _worker(connection, jobs, frame):
     try:
-        namespace = {"__builtins__": _BUILTINS, "pd": pd, "np": np,
-                     "df": frame.copy(deep=True), "out": pd.DataFrame(index=frame.index)}
-        exec(compile(check_code(code), "<featllm-generated>", "exec"), namespace)
-        result = namespace["out"]
-        if not isinstance(result, pd.DataFrame) or not result.index.equals(frame.index):
-            raise ValueError("out must be a DataFrame preserving input rows and index")
-        if list(result.columns) != list(columns):
-            raise ValueError("out columns must match rule IDs in their original order")
-        if result.isna().any().any() or not all(pd.api.types.is_numeric_dtype(t) for t in result.dtypes):
-            raise ValueError("rule outputs must be nonmissing numeric binary values")
-        if not result.isin([0, 1]).all().all():
-            raise ValueError("rule outputs must be binary (0 or 1)")
-        connection.send((True, result.astype(float)))
+        outputs = []
+        for code, input_columns, rule_ids in jobs:
+            program = compile(check_code(code), "<featllm-generated>", "exec")
+            outputs.append(_execute(program, frame.loc[:, list(input_columns)], rule_ids))
+        connection.send((True, outputs))
     except Exception as exc:
         connection.send((False, f"{type(exc).__name__}: {exc}"))
     finally:
         connection.close()
 
 
-def run_rule_code(code, frame, columns, timeout=15.0):
-    """Run generated row-wise code on copied predictors; return binary features.
+def run_rule_programs(jobs, frame, timeout=15.0):
+    """Run several generated programs in ONE child process.
 
+    ``jobs`` is a list of ``(code, input_columns, rule_ids)``; each program sees
+    a copy of ``frame[input_columns]`` and must fill ``out[rule_id]`` with 0/1.
+    Returns one float DataFrame per job. The deadline is ``timeout`` per job.
     The AST allowlist and process timeout do not provide memory or OS isolation.
     """
-    check_code(code)
-    if not np.isfinite(timeout) or timeout <= 0:
+    jobs = [(code, tuple(cols), list(ids)) for code, cols, ids in jobs]
+    if not jobs:
+        raise ValueError("provide at least one program")
+    for code, _, _ in jobs:
+        check_code(code)
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not np.isfinite(timeout) or timeout <= 0):
         raise ValueError("timeout must be positive and finite")
     context = mp.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(writer, code, frame, columns), daemon=True)
+    process = context.Process(target=_worker, args=(writer, jobs, frame), daemon=True)
     try:
         process.start()
         writer.close()
-        if not reader.poll(timeout):
-            raise TimeoutError(f"rule execution exceeded {timeout} seconds")
+        if not reader.poll(timeout * len(jobs)):
+            raise TimeoutError(f"rule execution exceeded {timeout} seconds per program")
         try:
             success, result = reader.recv()
         except EOFError as exc:
@@ -99,3 +115,8 @@ def run_rule_code(code, frame, columns, timeout=15.0):
             process.join()
         reader.close()
         writer.close()
+
+
+def run_rule_code(code, frame, columns, timeout=15.0):
+    """Run generated row-wise code on copied predictors; return binary features."""
+    return run_rule_programs([(code, frame.columns, columns)], frame, timeout)[0]

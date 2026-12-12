@@ -1,8 +1,10 @@
 """Offline tests of the FeatLLM workflow; no external API access."""
 import json
+import sys
 import unittest
+import warnings
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -11,9 +13,12 @@ from sklearn.exceptions import NotFittedError
 if __package__:
     from .featllm import FeatLLMClassifier, _fit_weights, few_shot_feature_engineering, make_openai_llm
     from .feature_code import check_code, run_rule_code
+    from .featllm import _balanced_examples, _feature_bags
 else:
     from featllm import FeatLLMClassifier, _fit_weights, few_shot_feature_engineering, make_openai_llm
     from feature_code import check_code, run_rule_code
+    from featllm import _balanced_examples, _feature_bags
+featllm_module = sys.modules[FeatLLMClassifier.__module__]
 
 
 class SignLLM:
@@ -32,7 +37,9 @@ class SignLLM:
                                   "class_index": item["class_index"],
                                   "condition": f"signal {comparator} 0",
                                   "explanation": "The sign separates the two regimes."})
-            return json.dumps({"rules": rules})
+            analysis = [{"feature": f["name"], "relationship": "Sign drives the regime."}
+                        for f in prompt["features"]]
+            return json.dumps({"feature_analysis": analysis, "rules": rules})
         return json.dumps({"code": "\n".join(
             f"out[{rule['id']!r}] = (df['signal'] {rule['condition'].split(' ', 1)[1]}).fillna(False).astype(int)"
             for rule in prompt["rules"])})
@@ -138,6 +145,8 @@ class FeatLLMTests(unittest.TestCase):
         model = FeatLLMClassifier(llm, n_estimators=2, rules_per_class=1,
                                  max_features=2, max_examples=2, timeout=20).fit(
             X, self.y, task_description="Check feature bags")
+        covered = [c for member in model.members_ for c in member.columns]
+        self.assertEqual(sorted(covered), sorted(X.columns))  # disjoint and complete
         for member, prompt in zip(model.members_, prompts[::2]):
             self.assertEqual(len(member.columns), 2)
             self.assertEqual(len(prompt["labeled_examples"]), 2)
@@ -162,6 +171,78 @@ class FeatLLMTests(unittest.TestCase):
             FeatLLMClassifier(SignLLM()).fit(self.X.assign(label=self.y), self.y, task_description="Sign")
         with self.assertRaisesRegex(ValueError, "rule extraction failed"):
             FeatLLMClassifier(lambda prompt: "{}", max_retries=0).fit(self.X, self.y, task_description="Sign")
+
+    def test_two_step_prompt_metadata_and_analysis(self):
+        llm = SignLLM()
+        X = self.X.assign(kind=["a", "b", None, "a", "b", "a"])
+        model = FeatLLMClassifier(llm, n_estimators=1, rules_per_class=1, timeout=20).fit(
+            X, self.y, task_description="Sign", feature_descriptions={"signal": "Sensor value"})
+        prompt = llm.prompts[0]
+        self.assertIn("Step 1", prompt["instructions"])
+        self.assertIn("feature_analysis", prompt["response_format"])
+        features = {f["name"]: f for f in prompt["features"]}
+        self.assertEqual(features["signal"]["type"], "numerical")
+        self.assertEqual(features["signal"]["description"], "Sensor value")
+        self.assertEqual(features["kind"]["type"], "categorical")
+        self.assertEqual(sorted(features["kind"]["categories"]), ["a", "b"])
+        self.assertEqual(set(model.members_[0].feature_analysis), {"signal", "kind"})
+
+    def test_balanced_examples_and_auto_feature_blocks(self):
+        rng = np.random.default_rng(0)
+        labels = np.array([0] * 20 + [1] * 3 + [2] * 20)
+        picked = _balanced_examples(labels, 3, 16, rng)
+        self.assertEqual(len(picked), 16)
+        self.assertEqual(len(set(picked)), 16)
+        counts = np.bincount(labels[picked], minlength=3)
+        self.assertEqual(counts[1], 3)  # small class fully used, rest balanced
+        self.assertLessEqual(abs(counts[0] - counts[2]), 1)
+        columns = [f"c{i}" for i in range(25)]
+        bags = _feature_bags(columns, "auto", 3, rng)
+        self.assertEqual(sorted(c for bag in bags for c in bag), sorted(columns))
+        self.assertTrue(all(len(bag) <= 10 for bag in bags))
+        self.assertEqual(_feature_bags(columns[:5], "auto", 2, rng), [tuple(columns[:5])] * 2)
+
+    def test_failed_member_is_dropped_with_warning(self):
+        good, calls = SignLLM(), {"n": 0}
+        def llm(text):
+            calls["n"] += 1
+            return "{}" if calls["n"] == 1 else good(text)  # member 0 fails extraction
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model = FeatLLMClassifier(llm, n_estimators=2, rules_per_class=1,
+                                      max_retries=0, timeout=20).fit(
+                self.X, self.y, task_description="Sign")
+        self.assertEqual(len(model.members_), 1)
+        self.assertTrue(any("dropped 1 of 2" in str(w.message) for w in caught))
+        self.assertIn("rule extraction failed", model.history_[1]["error"])
+        self.assertEqual(model.predict(self.X).tolist(), self.y.tolist())
+
+    def test_parallel_members_match_sequential(self):
+        # SignLLM always uses `signal`, so members whose block lacks it are
+        # dropped; dropping must also be identical under threads.
+        X = self.X.assign(other=1.0, third=2.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            fits = [FeatLLMClassifier(SignLLM(), n_estimators=3, rules_per_class=1,
+                                      max_features=1, n_jobs=n, timeout=20).fit(
+                        X, self.y, task_description="Sign") for n in (1, 3)]
+        self.assertEqual(len(fits[0].members_), 1)
+        self.assertEqual([m.columns for m in fits[0].members_],
+                         [m.columns for m in fits[1].members_])
+        self.assertEqual([h["member"] for h in fits[0].history_],
+                         [h["member"] for h in fits[1].history_])
+
+    def test_prediction_uses_one_worker(self):
+        model = FeatLLMClassifier(SignLLM(), n_estimators=3, rules_per_class=1, timeout=20).fit(
+            self.X, self.y, task_description="Sign")
+        calls = []
+        original = featllm_module.run_rule_programs
+        def counting(jobs, frame, timeout):
+            calls.append(len(jobs))
+            return original(jobs, frame, timeout)
+        with patch.object(featllm_module, "run_rule_programs", counting):
+            model.predict_proba(self.X)
+        self.assertEqual(calls, [3])
 
 
 if __name__ == "__main__":
