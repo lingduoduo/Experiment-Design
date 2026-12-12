@@ -1,16 +1,22 @@
 """Deterministic offline checks; no paid LLM calls."""
 import json
+import os
+import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 from sklearn.tree import DecisionTreeClassifier
 
 if __package__:
-    from .caafe import CAAFEClassifier, caafe_transform, run_feature_code, make_openai_llm
+    from .caafe import (CAAFEClassifier, caafe_transform, run_feature_code, make_openai_llm,
+                        _parse_response)
 else:
-    from caafe import CAAFEClassifier, caafe_transform, run_feature_code, make_openai_llm
+    from caafe import (CAAFEClassifier, caafe_transform, run_feature_code, make_openai_llm,
+                       _parse_response)
+caafe_module = sys.modules[CAAFEClassifier.__module__]
 
 
 def proposal(code, name="interaction"):
@@ -31,7 +37,7 @@ class CAAFETests(unittest.TestCase):
         ])
         prompts = []
         def llm(prompt):
-            prompts.append(json.loads(prompt))
+            prompts.append(prompt)
             return next(responses)
         original = self.X.copy(deep=True)
         classifier = CAAFEClassifier(
@@ -40,7 +46,9 @@ class CAAFETests(unittest.TestCase):
         ).fit(self.X, self.y, dataset_description="Predict whether two signs agree.")
         result = classifier.result_
         self.assertEqual([h["accepted"] for h in result.history], [False, True, False])
-        self.assertIn("error", prompts[1]["feedback"][0])
+        self.assertIn("Iteration 1: REJECTED", prompts[1])
+        self.assertIn("KeyError", prompts[1])
+        self.assertIn('df["interaction"]', prompts[2])  # accepted code is carried forward
         self.assertEqual(result.best_score, 1.0)
         self.assertGreater(result.best_score, result.baseline_score)
         self.assertEqual(len(result.history[1]["fold_scores"]), 2)
@@ -114,13 +122,78 @@ class CAAFETests(unittest.TestCase):
         frame = self.X.assign(city=["A", "B"] * 40)
         prompts = []
         def llm(prompt):
-            prompts.append(json.loads(prompt))
+            prompts.append(prompt)
             return "malformed JSON"
         classifier = CAAFEClassifier(llm, iterations=1, n_splits=1, sample_rows=0).fit(
             frame, self.y, dataset_description="Sign and city")
-        self.assertEqual(prompts[0]["training_samples"], [])
+        self.assertNotIn("Samples", prompts[0])
+        self.assertIn("city (object): NaN-freq [0%]", prompts[0])
         self.assertIn("error", classifier.result_.history[0])
         self.assertEqual(classifier.predict(frame.iloc[:2]).shape, (2,))
+
+    def test_transform_string_dispatch_is_restricted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "leak.csv")
+            for code in (f'df["a"].transform("to_csv", 0, "{path}")',
+                         f'df.groupby("a").transform("to_pickle", path="{path}")',
+                         'df["x"] = df["a"].transform(str.upper)'):
+                with self.subTest(code=code), self.assertRaises(ValueError):
+                    run_feature_code(code, self.X, timeout=20)
+            self.assertFalse(os.path.exists(path))
+        out = run_feature_code('df["b_mean_by_a"] = df.groupby("a")["b"].transform("mean")',
+                               self.X, timeout=20)
+        self.assertIn("b_mean_by_a", out)
+
+    def test_paper_style_code_block_response(self):
+        response = """Here is the next block:
+```python
+# Sign agreement
+# Usefulness: the target is whether a and b share a sign.
+# Input samples: 'a': [-1, 1, 1], 'b': [-1, 1, -1]
+df['interaction'] = df['a'] * df['b']
+# b is redundant once the interaction exists
+df.drop(columns=['b'], inplace=True)
+```end"""
+        code, features = _parse_response(response)
+        self.assertTrue(code.startswith("# Sign agreement"))
+        self.assertEqual([f["name"] for f in features], ["interaction", "b"])
+        self.assertIn("Usefulness", features[0]["explanation"])
+        with self.assertRaises(ValueError):
+            _parse_response("```python\ndf['x'] = df['a']\n```")  # unexplained
+
+    def test_prompt_describes_columns_target_and_metrics(self):
+        prompts = []
+        def llm(prompt):
+            prompts.append(prompt)
+            return "{}"
+        CAAFEClassifier(llm, iterations=1, n_splits=2, sample_rows=3,
+                        base_classifier=DecisionTreeClassifier(random_state=0)).fit(
+            self.X.assign(note=[None, "x"] * 40), self.y,
+            dataset_description="Predict whether two signs agree.")
+        prompt = prompts[0]
+        self.assertIn('Predict whether two signs agree.', prompt)
+        self.assertIn('predicting "target"', prompt)
+        self.assertIn("a (int64): NaN-freq [0%], Samples", prompt)
+        self.assertRegex(prompt, r"note \(object\): NaN-freq \[\d+%\]")
+        self.assertIn("Current validation score: accuracy=", prompt)
+        self.assertIn('"features"', prompt)
+
+    def test_one_worker_per_candidate(self):
+        calls = []
+        original = caafe_module._run_batch
+        def counting(code, frame, row_sets, timeout):
+            calls.append(len(row_sets))
+            return original(code, frame, row_sets, timeout)
+        with patch.object(caafe_module, "_run_batch", counting):
+            classifier = CAAFEClassifier(
+                lambda p: proposal('# Sign agreement\ndf["interaction"] = df["a"] * df["b"]'),
+                iterations=1, n_splits=3, timeout=20,
+                base_classifier=DecisionTreeClassifier(max_depth=1, random_state=0),
+            ).fit(self.X, self.y, dataset_description="Sign agreement")
+        self.assertTrue(classifier.result_.history[0]["accepted"])
+        # Selection: 3 train + 3 valid + full training rows in a single spawn,
+        # then one run for the final fit.
+        self.assertEqual(calls, [7, 1])
 
 
 if __name__ == "__main__":

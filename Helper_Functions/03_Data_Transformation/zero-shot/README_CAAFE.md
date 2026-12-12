@@ -91,16 +91,26 @@ supported through allowlisted pandas/NumPy operations.
 
 ## What gets automated
 
-1. Build the prompt from domain context, column types, missingness, and sample rows.
-2. Ask the LLM for incremental Python code and feature explanations.
-3. Check code syntax and allowed operations; execute in a child process.
-4. Replay the entire candidate program separately on every training and validation
-   partition. Fit imputation, categorical encoding, and the classifier on training
-   partitions only. Reuse the same partitions across candidates.
-5. Average accuracy and ROC AUC across splits; retain changes only when their mean
-   improvement exceeds `min_improvement`.
-6. Return scores and execution errors to the LLM for the next iteration.
-7. Replay the accepted program on all training predictors and fit the final model.
+The loop mirrors Figure 1 of the paper:
+
+1. **Context.** Build a prompt from your `dataset_description`, the target name,
+   and one line per column: dtype, NaN frequency, and `sample_rows` sample values
+   taken from training rows only (the paper's prompt layout).
+2. **Generate.** The LLM writes the next code block in the paper's comment template
+   (`# Feature name`, `# Usefulness: ...`, `# Input samples: ...`, then
+   `df['new'] = ...`, or `df.drop(columns=[...], inplace=True)` with a reason).
+3. **Check and execute.** Validate syntax and allowed operations, then run the
+   accepted program plus the candidate block in **one** spawned worker that
+   transforms every training and validation partition separately.
+4. **Evaluate.** Fit imputation, categorical encoding, and the classifier on the
+   training partitions only; reuse the same partitions for every candidate.
+5. **Select.** Keep the block only if mean(accuracy, ROC AUC) improves by more
+   than `min_improvement` (the paper's acceptance rule).
+6. **Feedback.** The next prompt contains the accepted code, current scores, and
+   the last `feedback_window` attempts (scores, improvement, rejected code, errors),
+   so the LLM can repair failures or try a different idea.
+7. **Deploy.** Replay the accepted program on all training predictors and fit the
+   final model; `transform`/`predict` replay it on new data.
 
 The LLM can add or modify columns and drop redundant ones. It can use interactions,
 string cleaning, dates, domain thresholds, bins, and NumPy operations. For example,
@@ -117,12 +127,26 @@ an actual model response could be:
 }
 ```
 
-Any provider can be used: supply `llm(prompt: str) -> str` returning that JSON.
+Any provider can be used: supply `llm(prompt: str) -> str`. JSON as above is
+preferred. A paper-style fenced block is also accepted; explanations are then read
+from the comments preceding each assigned or dropped column, and a block without
+explanatory comments is rejected:
+
+````text
+```python
+# Approximate cumulative subscription spend
+# Usefulness: long-tenured, high-spend customers churn less.
+# Input samples: 'tenure_months': [3, 40, 12], 'monthly_charge': [20.0, 75.5, 50.0]
+df['total_spend'] = df['tenure_months'] * df['monthly_charge']
+```end
+````
+
 The OpenAI adapter uses the [official Python SDK's Responses API](https://github.com/openai/openai-python).
 Provider errors propagate; malformed responses and transformation/evaluation
 failures consume an iteration and become feedback. The loop is bounded by
-`iterations`. Each proposal incurs model fits and process startup overhead across
-all splits, so start with a small iteration/split count for larger datasets.
+`iterations`. Each proposal costs one worker process plus `n_splits` model fits,
+so start with a small iteration/split count for larger datasets. `timeout` applies
+per program execution (the worker's deadline is `timeout` × number of partitions).
 
 ## Evaluation and customization
 
@@ -158,7 +182,9 @@ feature selection can overfit validation results.
 
 ## Execution and data handling
 
-Generated code has an AST operation allowlist, no imports or arbitrary calls, a
+Generated code has an AST operation allowlist, no imports or arbitrary calls,
+`transform` restricted to named aggregations (`"mean"`, `"sum"`, `"rank"`, …,
+because pandas otherwise dispatches strings such as `"to_csv"` to any method), a
 separate process, a configurable timeout, and schema/index checks. Imports,
 reflection, file/network methods, lambdas, comprehensions, and function definitions
 are rejected. This **is not an OS security sandbox** and does not impose memory
