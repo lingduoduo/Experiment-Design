@@ -12,10 +12,10 @@ from sklearn.tree import DecisionTreeClassifier
 
 if __package__:
     from .caafe import (CAAFEClassifier, caafe_transform, run_feature_code, make_openai_llm,
-                        _parse_response)
+                        _parse_response, evaluate_caafe)
 else:
     from caafe import (CAAFEClassifier, caafe_transform, run_feature_code, make_openai_llm,
-                       _parse_response)
+                       _parse_response, evaluate_caafe)
 caafe_module = sys.modules[CAAFEClassifier.__module__]
 
 
@@ -47,7 +47,7 @@ class CAAFETests(unittest.TestCase):
         result = classifier.result_
         self.assertEqual([h["accepted"] for h in result.history], [False, True, False])
         self.assertIn("Iteration 1: REJECTED", prompts[1])
-        self.assertIn("KeyError", prompts[1])
+        self.assertIn("unknown columns ['missing']", prompts[1])  # caught before execution
         self.assertIn('df["interaction"]', prompts[2])  # accepted code is carried forward
         self.assertEqual(result.best_score, 1.0)
         self.assertGreater(result.best_score, result.baseline_score)
@@ -182,7 +182,7 @@ df.drop(columns=['b'], inplace=True)
         calls = []
         original = caafe_module._run_batch
         def counting(code, frame, row_sets, timeout):
-            calls.append(len(row_sets))
+            calls.append(len(frame) if row_sets is None else len(row_sets))
             return original(code, frame, row_sets, timeout)
         with patch.object(caafe_module, "_run_batch", counting):
             classifier = CAAFEClassifier(
@@ -191,9 +191,82 @@ df.drop(columns=['b'], inplace=True)
                 base_classifier=DecisionTreeClassifier(max_depth=1, random_state=0),
             ).fit(self.X, self.y, dataset_description="Sign agreement")
         self.assertTrue(classifier.result_.history[0]["accepted"])
-        # Selection: 3 train + 3 valid + full training rows in a single spawn,
-        # then one run for the final fit.
+        # Selection: 3 cached train + 3 valid frames + the full training frame in
+        # a single spawn, then one run for the final fit.
         self.assertEqual(calls, [7, 1])
+
+
+    def tree(self):
+        return DecisionTreeClassifier(max_depth=1, random_state=0)
+
+    def test_optional_description_and_structured_comments(self):
+        prompts = []
+        paper = """```python
+# Sign agreement of a and b
+# Usefulness: equal signs define the class.
+# Used columns: ['a', 'b']
+# Input samples: 'a': [-1, 1, 1], 'b': [1, 1, -1]
+df['agree'] = df['a'] * df['b']
+```end"""
+        def llm(prompt):
+            prompts.append(prompt)
+            return paper
+        classifier = CAAFEClassifier(llm, base_classifier=self.tree(), iterations=1,
+                                     n_splits=2, timeout=20).fit(self.X, self.y)
+        self.assertIn("No description was provided", prompts[0])
+        self.assertIn("# Used columns:", prompts[0])
+        self.assertIn("Think step by step", prompts[0])
+        feature = classifier.result_.features[0]
+        self.assertEqual(feature["usefulness"], "equal signs define the class.")
+        self.assertEqual(feature["used_columns"], ["a", "b"])
+        self.assertEqual(feature["description"], "Sign agreement of a and b")
+        self.assertIn("'a': [-1, 1, 1]", feature["input_samples"])
+        self.assertEqual(classifier.result_.history[0]["used_columns"], ["a", "b"])
+
+    def test_accepted_output_is_next_input_and_deltas_are_recorded(self):
+        blocks = iter([
+            proposal('# Sign agreement\nscale = 2\ndf["interaction"] = df["a"] * df["b"] * scale'),
+            proposal('# Reuses the accepted column\ndf["agree"] = df["interaction"] > 0', "agree"),
+            proposal('# Uses a variable from an earlier block\ndf["again"] = df["a"] * scale', "again"),
+        ])
+        seen = []
+        original = caafe_module._run_frames
+        def spy(code, frames, timeout):
+            seen.append([list(frame.columns) for frame in frames])
+            return original(code, frames, timeout)
+        with patch.object(caafe_module, "_run_frames", spy):
+            classifier = CAAFEClassifier(lambda p: next(blocks), base_classifier=self.tree(),
+                                         iterations=3, n_splits=2, timeout=20).fit(
+                self.X, self.y, dataset_description="signs")
+        history = classifier.result_.history
+        # Block 2 runs on the cached output of block 1, not on raw columns.
+        self.assertTrue(all("interaction" in columns for columns in seen[1]))
+        self.assertTrue(history[0]["accepted"])
+        self.assertEqual(set(history[0]["deltas"]), {"accuracy", "roc_auc"})
+        self.assertAlmostEqual(history[0]["improvement"], sum(history[0]["deltas"].values()) / 2)
+        self.assertGreater(history[0]["improvement"], 0)
+        self.assertFalse(history[1]["accepted"])  # no further gain: rolled back
+        self.assertIn("NameError", history[2]["error"])  # earlier variables are not carried over
+        self.assertNotIn("agree", classifier.result_.output_columns)
+        self.assertEqual(classifier.result_.estimator, "DecisionTreeClassifier")
+
+    def test_tabpfn_option_and_final_evaluation_protocol(self):
+        import importlib.util
+        if importlib.util.find_spec("tabpfn") is None:
+            with self.assertRaises(ImportError):
+                CAAFEClassifier(lambda p: "", base_classifier="tabpfn").fit(
+                    self.X, self.y, dataset_description="x")
+        with self.assertRaises(ValueError):
+            CAAFEClassifier(lambda p: "", base_classifier="xgboost").fit(
+                self.X, self.y, dataset_description="x")
+        table = evaluate_caafe(
+            self.X, self.y, lambda p: proposal('# Sign agreement\ndf["interaction"] = df["a"] * df["b"]'),
+            seeds=(0, 1), base_classifier=self.tree(), iterations=1, n_splits=2, timeout=20)
+        self.assertEqual(table.seed.tolist(), [0, 1, "mean"])
+        mean = table.iloc[-1]
+        self.assertEqual(mean.caafe_accuracy, 1.0)
+        self.assertGreater(mean.delta_accuracy, 0)
+        self.assertEqual(mean.accepted_blocks, 1)
 
 
 if __name__ == "__main__":
