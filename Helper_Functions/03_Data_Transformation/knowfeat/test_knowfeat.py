@@ -279,8 +279,76 @@ class KnowFeatTests(unittest.TestCase):
     def test_statistical_floors(self):
         labels = np.random.default_rng(0).integers(0, 2, 20000)
         thresholds = calibrate_thresholds(labels, 10, 0.95, np.random.default_rng(1))
-        self.assertGreaterEqual(thresholds["iv"], 0.005)
-        self.assertGreaterEqual(thresholds["ks"], 0.005)
+        # Paper card thresholds (IV > 0.02, KS > 0.05) bind when noise is tiny.
+        self.assertEqual((thresholds["iv"], thresholds["ks"]), (0.02, 0.05))
+        self.assertLess(thresholds["noise_iv"], 0.02)
+        custom = calibrate_thresholds(labels, 10, 0.95, np.random.default_rng(1), {"iv": 0., "ks": 0.})
+        self.assertEqual(custom["iv"], custom["noise_iv"])
+        for kwargs in ({"min_iv": -1}, {"min_ks": float("nan")}, {"post_selection": "yes"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.model(lambda p: action(), **kwargs).fit(self.X, self.y, task_description="Signs")
+
+    def test_funnel_and_feature_card_summary(self):
+        constant = "def generate_feature(df):\n    return df['a'] * 0\n"
+        replies = iter([action("def generate_feature(df):\n    return df['missing']\n"), action(),
+                        action(constant, name="flat")])
+        model = self.model(lambda p: next(replies), budget_per_dimension=2).fit(
+            self.X, self.y, task_description="Signs")
+        self.assertEqual({k: v for k, v in model.funnel_.items() if k != "by_dimension"},
+                         {"proposed": 3, "L1_passed": 2, "L2_passed": 1, "L3_passed": 1, "selected": 1})
+        self.assertEqual(model.funnel_["by_dimension"]["signals"]["proposed"], 3)
+        accepted, flat = model.provenance_
+        summary = accepted["summary"]
+        self.assertEqual(summary["status"], "accepted")
+        self.assertEqual(summary["knowledge_ids"], ["EXPERT_SIGN"])
+        self.assertEqual(summary["L2"]["iv_threshold"], model.thresholds_["iv"])
+        self.assertGreater(summary["L2"]["iv"], summary["L2"]["iv_threshold"])
+        self.assertEqual(summary["L2"]["correlation_threshold"], 0.7)
+        self.assertGreater(summary["L3"]["delta_roc_auc"], 0)
+        self.assertEqual(summary["L3"]["stage"], "registration")
+        for fragment in ("grounded in EXPERT_SIGN", "IV=", f"threshold >{model.thresholds_['iv']:.3f}", "KS=", "max correlation",
+                         "missing 0%", "ΔAUC=+", "ΔRecall=", "precision", "Decision: accepted."):
+            self.assertIn(fragment, summary["text"])
+        self.assertEqual(flat["summary"]["status"], "rejected_L2")
+        self.assertIsNone(flat["summary"]["L3"])
+        self.assertIn("failed: constant", flat["summary"]["text"])
+
+    def test_post_selection_removes_features_made_redundant(self):
+        import importlib
+        implementation = importlib.import_module(KnowFeatClassifier.__module__)
+        original_evaluator = implementation.fit_evaluator
+        X = pd.DataFrame({"s": [0., 0., 1., 1.] * 50, "t": [0., 1., 0., 1.] * 50})
+        y = pd.Series(((X.s + X.t) > 1).astype(int), name="target")
+        def scripted():
+            return iter([action(f"def generate_feature(df):\n    return df['{column}'] * 1.0\n",
+                                source=f"schema:{column}", name=name, inputs=(column,))
+                         for name, column in (("first", "s"), ("second", "t"))])
+        def controlled(train, *args, **kwargs):
+            metrics, model, encoder = original_evaluator(train, *args, **kwargs)
+            # 'second' alone is as good as both: 'first' becomes redundant later.
+            metrics["roc_auc"] = 0.7 if "second" in train else 0.6 if "first" in train else 0.5
+            return metrics, model, encoder
+        fits = {}
+        for post in (True, False):
+            replies = scripted()
+            with patch.object(implementation, "fit_evaluator", side_effect=controlled):
+                fits[post] = KnowFeatClassifier(lambda p: next(replies), dimensions=("signals",), rounds=1,
+                    budget_per_dimension=2, seeds=(42, 123), n_noise=10, timeout=20, post_selection=post,
+                    estimator=DecisionTreeClassifier(max_depth=1)).fit(X, y, task_description="Joint rules")
+        model = fits[True]
+        self.assertEqual([f.name for f in model.features_], ["second"])
+        self.assertEqual(model.best_metrics_["roc_auc"], 0.7)
+        first = model.provenance_[0]
+        self.assertEqual(first["removed_by"], "post_selection")
+        self.assertFalse(first["accepted"])
+        self.assertEqual(first["summary"]["status"], "removed_post_selection")
+        self.assertEqual(first["summary"]["L3"]["stage"], "post_selection")
+        self.assertEqual(first["summary"]["L3"]["delta_roc_auc"], 0)
+        self.assertEqual(model.funnel_["L3_passed"], 2)
+        self.assertEqual(model.funnel_["selected"], 1)
+        self.assertEqual(model.get_feature_names_out().tolist(), ["s", "t", "second"])
+        self.assertEqual(model.history_[-1]["stage"], "post_selection")
+        self.assertEqual([f.name for f in fits[False].features_], ["first", "second"])
 
 
 if __name__ == "__main__":

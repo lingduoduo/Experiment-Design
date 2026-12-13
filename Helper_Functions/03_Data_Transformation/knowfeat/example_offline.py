@@ -49,6 +49,8 @@ def main():
     print("Accepted features:", [f.name for f in model.features_])
     print("Provenance source IDs:", model.features_[0].provenance["knowledge_ids"])
     print("Importance method:", model.budget_history_[0]["importance_methods"])
+    print("Feature funnel:", {k: v for k, v in model.funnel_.items() if k != "by_dimension"})
+    print("Feature card:", model.features_[0].provenance["summary"]["text"])
     print("LLM calls during prediction:", agent.calls - calls_after_fit)
 
 

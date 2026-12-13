@@ -103,6 +103,47 @@ def _explore(X, columns, sample_rows):
             "samples": json.loads(frame.head(sample_rows).to_json(orient="records", date_format="iso"))}
 
 
+def _summarize(card, selected, scoring, max_correlation, max_missing):
+    """Compact feature card in the paper's format: cited IDs, L2 values against
+    thresholds, the deciding L3 deltas and precision, and the final decision."""
+    l2, reports = card["verification"]["L2"], card["verification"]["L3"]
+    admitted = [r for r in reports if r["passed"] and r["stage"] != "post_selection"]
+    post = [r for r in reports if r["stage"] == "post_selection"]
+    if selected:
+        status = "accepted"
+    elif card.get("removed_by") == "post_selection":
+        status = "removed_post_selection"
+    elif not l2["passed"]:
+        status = "rejected_L2"
+    else:
+        status = "rejected_L3"
+    statistics = {"iv": l2["iv"], "iv_threshold": l2["thresholds"]["iv"], "ks": l2["ks"],
+                  "ks_threshold": l2["thresholds"]["ks"], "max_correlation": l2["redundancy"],
+                  "correlation_threshold": max_correlation, "missing_rate": l2["missing_rate"],
+                  "missing_threshold": max_missing, "passed": l2["passed"], "reasons": l2["reasons"]}
+    text = (f"{card['name']}: grounded in {', '.join(card['knowledge_ids'])}. "
+            f"L2: IV={l2['iv']:.3f} (threshold >{l2['thresholds']['iv']:.3f}), "
+            f"KS={l2['ks']:.3f} (threshold >{l2['thresholds']['ks']:.3f}), "
+            f"max correlation {l2['redundancy']:.2f} (<{max_correlation:g}), "
+            f"missing {l2['missing_rate']:.0%} (<={max_missing:.0%})"
+            + ("" if l2["passed"] else f", failed: {', '.join(l2['reasons'])}") + ".")
+    deciding = post[-1] if post else admitted[-1] if admitted else reports[-1] if reports else None
+    model = None
+    if deciding is not None:
+        before, after = deciding["before"], deciding["after"]
+        model = {"stage": deciding["stage"], "passed": deciding["passed"], "metric": scoring,
+                 "delta_roc_auc": after["roc_auc"] - before["roc_auc"],
+                 "delta_recall": after["recall"] - before["recall"],
+                 "precision": after["precision"], "seed_wins": deciding["seed_wins"],
+                 "required_seed_wins": deciding["required_seed_wins"], "seeds": len(deciding["per_seed"])}
+        text += (f" L3 ({deciding['stage']}): ΔAUC={model['delta_roc_auc'] * 100:+.2f} pp, "
+                 f"ΔRecall={model['delta_recall'] * 100:+.2f} pp, precision {model['precision']:.1%}, "
+                 f"seed wins {model['seed_wins']}/{model['seeds']}.")
+    text += f" Decision: {status}."
+    return {"status": status, "knowledge_ids": list(card["knowledge_ids"]), "L2": statistics,
+            "L3": model, "text": text}
+
+
 @dataclass
 class FeatureArtifact:
     name: str
@@ -144,7 +185,7 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                  min_improvement=0.0, estimator=None, sample_rows=0,
                  failure_memory=10, cross_examples=5, shap_rows=256,
                  timeout=30., random_state=42, min_seed_win_rate=0.5,
-                 max_knowledge=40, n_jobs=1):
+                 max_knowledge=40, n_jobs=1, min_iv=0.02, min_ks=0.05, post_selection=True):
         self.llm = llm
         self.knowledge = knowledge
         self.knowledge_types = knowledge_types
@@ -177,6 +218,9 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
         self.min_seed_win_rate = min_seed_win_rate
         self.max_knowledge = max_knowledge
         self.n_jobs = n_jobs
+        self.min_iv = min_iv
+        self.min_ks = min_ks
+        self.post_selection = post_selection
 
     def fit(self, X, y, *, task_description):
         _frame(X)
@@ -210,6 +254,12 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
             raise ValueError("timeout must be positive and finite")
         if not np.isfinite(self.min_improvement) or self.min_improvement < 0:
             raise ValueError("min_improvement must be nonnegative and finite")
+        for name in ("min_iv", "min_ks"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a nonnegative number")
+        if not isinstance(self.post_selection, bool):
+            raise ValueError("post_selection must be a boolean")
         if self.scoring not in {"roc_auc", "recall"}:
             raise ValueError("scoring must be roc_auc or recall")
         if isinstance(self.dimensions, str):
@@ -240,7 +290,8 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
         splits = [next(StratifiedShuffleSplit(n_splits=1, test_size=self.validation_size,
                                              random_state=seed).split(X, labels)) for seed in seeds]
         rng = np.random.default_rng(self.random_state)
-        thresholds = calibrate_thresholds(labels, self.n_noise, self.noise_quantile, rng)
+        thresholds = calibrate_thresholds(labels, self.n_noise, self.noise_quantile, rng,
+                                          {"iv": self.min_iv, "ks": self.min_ks})
         estimator = default_estimator() if self.estimator is None else self.estimator
         accepted, pool, history, failures, seen = [], [], [], [], set()
         self.history_, self.failure_memory_, self.provenance_ = history, failures, []
@@ -301,11 +352,11 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
             failures.append({"name": card.get("name"), "dimension": card.get("dimension"),
                              "reason": reason, "code": card.get("code")})
 
-        def model_check(candidate):
+        def model_check(candidate, stage):
             candidate.last_against = tuple(c.artifact.name for c in accepted)
             evaluation = evaluate(accepted + [candidate], reference=current)
             passed = improves(evaluation)
-            report = {"passed": passed, "against": candidate.last_against,
+            report = {"stage": stage, "passed": passed, "against": candidate.last_against,
                 "before": dict(current["metrics"]), "after": evaluation["metrics"],
                 "per_seed": evaluation["per_seed"], "seeds": seeds[:len(evaluation["per_seed"])],
                 "seed_wins": evaluation["seed_wins"], "required_seed_wins": required_wins,
@@ -381,6 +432,18 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                 keys = keys[:self.max_knowledge]
             return {key: assets[key] for key in keys}, len(keys)
 
+        def importances(evaluation, candidates):
+            """Mean native TreeSHAP (or labeled fallback) per candidate across seeds."""
+            importance, methods = {c.artifact.name: 0. for c in candidates}, []
+            if candidates:
+                for model, fitted_encoder, validation_frame in evaluation["models"]:
+                    values, method = feature_importance(model, fitted_encoder, validation_frame.iloc[:self.shap_rows])
+                    methods.append(method)
+                    for name in importance:
+                        importance[name] += float(values[fitted_encoder.numeric_.index(name)]) / len(evaluation["models"])
+            return importance, methods
+
+        proposed = Counter({dimension: 0 for dimension in dimensions})
         budgets = {dimension: self.budget_per_dimension for dimension in dimensions}
         budget_history, cross_context, idle = [], [], 0
         for round_index in range(self.rounds):
@@ -439,6 +502,7 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                                 transcript.append({"tool": tool, "result": result})
                                 continue
                             if tool != "register_feature": raise ValueError("unknown tool")
+                            proposed[dimension] += 1
                             candidate = register(arguments, dimension, available, round_index)
                         except Exception as exc:
                             report = {"round": round_index, "dimension": dimension, "stage": "L1_or_registration",
@@ -458,7 +522,7 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                             history.append({"round": round_index, "dimension": dimension, "name": card["name"],
                                             "stage": "L2", "passed": False, "quality": card["verification"]["L2"]})
                             break
-                        passed, evaluation = model_check(candidate)
+                        passed, evaluation = model_check(candidate, "registration")
                         if passed:
                             accepted.append(candidate)
                             current = evaluation
@@ -479,7 +543,7 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                 l2 = statistical_check(candidate.full, labels, [c.full for c in accepted],
                     thresholds, self.max_missing_rate, self.max_correlation)
                 if not l2["passed"]: continue
-                passed, evaluation = model_check(candidate)
+                passed, evaluation = model_check(candidate, "forward_selection")
                 if passed:
                     accepted.append(candidate)
                     pool.remove(candidate)
@@ -487,13 +551,7 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                     candidate.artifact.provenance.update(accepted=True, accepted_via="forward_selection")
                 history.append({"round": round_index, "name": candidate.artifact.name,
                                 "stage": "forward_selection", "passed": passed})
-            importance, methods = {c.artifact.name: 0. for c in accepted}, []
-            if accepted:
-                for model, fitted_encoder, validation_frame in current["models"]:
-                    values, method = feature_importance(model, fitted_encoder, validation_frame.iloc[:self.shap_rows])
-                    methods.append(method)
-                    for name in importance:
-                        importance[name] += float(values[fitted_encoder.numeric_.index(name)]) / len(seeds)
+            importance, methods = importances(current, accepted)
             dimension_scores = {}
             for dimension in dimensions:
                 scores = [importance[c.artifact.name] for c in accepted if c.artifact.dimension == dimension]
@@ -508,6 +566,52 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
             budgets = next_budgets
             idle = idle + 1 if len(accepted) == before_count else 0
             if idle >= self.patience or len(accepted) >= self.max_features: break
+        # L3 post-hoc selection: features accepted early can become redundant once
+        # later ones arrive. Revisit them, least important first, and keep each
+        # only if the set with it still beats the set without it under the same
+        # seed-majority rule used for acceptance.
+        if self.post_selection and len(accepted) > 1:
+            importance, _ = importances(current, accepted)
+            for candidate in sorted(list(accepted), key=lambda c: importance[c.artifact.name]):
+                if len(accepted) < 2:
+                    break
+                others = [c for c in accepted if c is not candidate]
+                without = evaluate(others)
+                wins = sum(full[self.scoring] > reduced[self.scoring]
+                           for full, reduced in zip(current["per_seed"], without["per_seed"]))
+                delta = current["metrics"][self.scoring] - without["metrics"][self.scoring]
+                needed = wins >= required_wins and delta > self.min_improvement
+                valid_without = self.scoring != "recall" or without["metrics"]["precision"] >= self.min_precision
+                keep = needed or not valid_without
+                card = candidate.artifact.provenance
+                card["verification"]["L3"].append({
+                    "stage": "post_selection", "passed": keep,
+                    "against": tuple(c.artifact.name for c in others),
+                    "before": dict(without["metrics"]), "after": dict(current["metrics"]),
+                    "per_seed": current["per_seed"], "seeds": seeds, "seed_wins": wins,
+                    "required_seed_wins": required_wins, "early_stopped": False, "delta": delta})
+                history.append({"stage": "post_selection", "name": card["name"], "passed": keep,
+                                "metrics": without["metrics"] if not keep else current["metrics"]})
+                if not keep:
+                    accepted.remove(candidate)
+                    current = without
+                    card.update(accepted=False, removed_by="post_selection")
+        final_names = {c.artifact.name for c in accepted}
+        for card in self.provenance_:
+            card["summary"] = _summarize(card, card["name"] in final_names, self.scoring,
+                                         self.max_correlation, self.max_missing_rate)
+        stages = ("proposed", "L1_passed", "L2_passed", "L3_passed", "selected")
+        by_dimension = {}
+        for dimension in dimensions:
+            cards = [card for card in self.provenance_ if card["dimension"] == dimension]
+            by_dimension[dimension] = dict(zip(stages, (
+                proposed[dimension], len(cards),
+                sum(card["verification"]["L2"]["passed"] for card in cards),
+                sum(any(r["passed"] and r["stage"] != "post_selection" for r in card["verification"]["L3"])
+                    for card in cards),
+                sum(card["name"] in final_names for card in cards))))
+        self.funnel_ = {stage: sum(counts[stage] for counts in by_dimension.values()) for stage in stages}
+        self.funnel_["by_dimension"] = by_dimension
         # Final fit uses all supplied development rows. Frozen test data is never
         # supplied to this method and only reaches transform/predict afterwards.
         full = feature_frame(accepted)

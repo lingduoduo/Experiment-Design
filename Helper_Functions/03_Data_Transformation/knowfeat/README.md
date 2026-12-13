@@ -195,9 +195,11 @@ rather than the diagram's different threshold. L2 uses development labels only.
 
 A candidate whose full development output is a near-exact copy (|corr| ≥ 0.999)
 of a pooled candidate fails L2 as `duplicate_of_pool`. Different code with the
-same values would otherwise pay for a full L3 refit. IV and KS thresholds also
-have the reference configuration's floor of 0.005, so a large-sample noise
-quantile near zero cannot admit negligible signals.
+same values would otherwise pay for a full L3 refit. Calibrated thresholds never
+fall below `min_iv=0.02` and `min_ks=0.05`, the thresholds shown on the paper's
+feature cards, so a large-sample noise quantile near zero cannot admit negligible
+signals. `thresholds_` records both the applied thresholds and the raw noise
+quantiles (`noise_iv`, `noise_ks`).
 
 **L3: effectiveness.** The default evaluator is XGBoost with 200 trees, depth 6,
 and learning rate 0.1. Fixed stratified internal 80/20 splits use seeds
@@ -222,6 +224,48 @@ Candidates passing L2 but failing L3 enter a pool. Greedy forward selection
 revisits them after accepted context changes and rechecks redundancy. This can
 capture improvements conditional on already accepted features, but cannot guarantee
 recovery of arbitrary pairs that are useless individually.
+
+**L3 post-hoc selection.** A feature accepted early can become redundant once
+later features arrive. After the last round (`post_selection=True`), accepted
+features are revisited from least to most important (TreeSHAP). Each is kept only
+if the set with it beats the set without it under the same rule as acceptance:
+mean improvement above `min_improvement` and wins on the required share of seeds.
+For `scoring="recall"`, a feature is also kept when removing it would break the
+precision floor. Removed features stay in `provenance_` with
+`removed_by="post_selection"`. This is the paper's final selection step (on
+SimECNY it reduced 52 candidates to 4). It reuses the selection splits, so
+`best_metrics_` remains a selection score.
+
+## Feature funnel and feature cards
+
+`funnel_` counts candidates at each stage, overall and per dimension under
+`by_dimension`:
+
+| stage | meaning |
+| --- | --- |
+| `proposed` | `register_feature` calls, including ones that fail registration or execution |
+| `L1_passed` | registered, grounded, and executed on every frame |
+| `L2_passed` | passed the statistical checks at registration |
+| `L3_passed` | accepted at registration or by forward selection |
+| `selected` | kept after post-hoc selection, i.e. the final features |
+
+Every card in `provenance_` gets a `summary`. It holds the final `status`
+(`accepted`, `removed_post_selection`, `rejected_L2`, `rejected_L3`), the cited
+knowledge IDs, L2 values next to their thresholds (IV, KS, maximum correlation,
+missing rate), and the deciding L3 result: ΔAUC, ΔRecall, precision and seed
+wins. For a final feature, the deciding result comes from post-hoc selection,
+meaning its contribution to the final set. Each summary also has one line of
+`text` in the paper's style, for example:
+
+```text
+sign_product: grounded in EXPERT_SIGN. L2: IV=10.502 (threshold >0.229), KS=1.000 (threshold >0.152),
+max correlation 0.00 (<0.7), missing 0% (<=30%). L3 (registration): ΔAUC=+55.00 pp,
+ΔRecall=+32.50 pp, precision 100.0%, seed wins 2/2. Decision: accepted.
+```
+
+The full card still holds the code and its hash, inputs, explanation,
+reasoning-chain steps, knowledge snapshots with content hashes, and every L1, L2
+and L3 report.
 
 ## Search memory, attribution, and replay
 
