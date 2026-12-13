@@ -4,15 +4,23 @@ Implements the loop of Hollmann, Müller & Hutter (2023),
 "Large Language Models for Automated Data Science: Introducing CAAFE for
 Context-Aware Automated Feature Engineering" (https://arxiv.org/abs/2305.03403):
 
-1. Describe the dataset to an LLM: user-written context, column names, dtypes,
-   missing-value rates, and sample values (training rows only).
+1. Describe the dataset to an LLM: optional user-written context, column names,
+   dtypes, missing-value rates, and sample values (training rows only), plus a
+   code template with chain-of-thought instructions (meaning and usefulness ->
+   used columns -> sample values -> code).
 2. The LLM writes one commented pandas code block that adds semantically
    meaningful features or drops redundant ones, explaining each change.
-3. The block is executed on every train/validation split (never on the full
-   frame before splitting) and a downstream classifier is scored.
-4. The block is kept only if mean(ROC AUC, accuracy) improves; the result and
-   any error are fed back to the LLM for the next iteration.
-5. The accepted program is replayed on future data before prediction.
+3. The block is parsed and checked against an operation allowlist; columns it
+   reads must exist. Errors are fed back to the next iteration.
+4. The block runs on every train/validation split (never on the full frame
+   before splitting) and a downstream classifier (e.g. TabPFN) is scored. It is
+   kept only if the average of mean(delta accuracy) and mean(delta ROC AUC)
+   over the splits is positive; otherwise it is rolled back.
+5. An accepted block's transformed splits become the next iteration's input,
+   and the accepted program is replayed on future data before prediction.
+
+``evaluate_caafe`` repeats the paper's final protocol: 50/50 splits over five
+random seeds, comparing the base classifier with and without CAAFE.
 
 Generated code is checked against an AST allowlist and run in a spawned child
 process with a timeout. This is defense in depth, not a security sandbox; run
@@ -142,8 +150,11 @@ def _execute(program, frame):
 def _worker(connection, code, frame, row_sets):
     try:
         program = compile(_check_code(code), "<caafe-generated>", "exec")
-        outputs = [_execute(program, frame if rows is None else frame.iloc[rows])
-                   for rows in row_sets]
+        # ``frame`` is either one DataFrame indexed by row_sets, or a list of
+        # already-transformed frames (row_sets is then None).
+        targets = frame if row_sets is None else [
+            frame if rows is None else frame.iloc[rows] for rows in row_sets]
+        outputs = [_execute(program, target) for target in targets]
         connection.send((True, outputs))
     except Exception as exc:
         connection.send((False, f"{type(exc).__name__}: {exc}"))
@@ -166,12 +177,13 @@ def _run_batch(code, frame, row_sets, timeout):
     """
     _check_code(code)
     _validate_timeout(timeout)
+    count = len(frame) if row_sets is None else len(row_sets)
     # Spawn avoids inheriting threaded ML runtime state. Keep application calls
     # under an `if __name__ == '__main__'` guard when using scripts.
     context = mp.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
     process = context.Process(target=_worker, args=(writer, code, frame, row_sets), daemon=True)
-    deadline = timeout * len(row_sets)
+    deadline = timeout * count
     try:
         process.start()
         writer.close()
@@ -193,6 +205,11 @@ def _run_batch(code, frame, row_sets, timeout):
         writer.close()
 
 
+def _run_frames(code, frames, timeout):
+    """Run ``code`` independently on each frame of a list (one worker)."""
+    return _run_batch(code, list(frames), None, timeout)
+
+
 def run_feature_code(code, frame, timeout=10.0):
     """Execute allowlisted Python in a child process, preserving the input frame.
 
@@ -208,6 +225,21 @@ def _categorical_strings(values):
     return pd.DataFrame(values).astype(object).where(pd.notna(values), np.nan).map(
         lambda value: str(value) if pd.notna(value) else np.nan
     )
+
+
+def _base_estimator(base_classifier, random_state):
+    """RandomForest by default; "tabpfn" loads the paper's evaluation model."""
+    if base_classifier is None:
+        return RandomForestClassifier(n_estimators=100, random_state=random_state)
+    if isinstance(base_classifier, str):
+        if base_classifier != "tabpfn":
+            raise ValueError('base_classifier must be an sklearn classifier, None, or "tabpfn"')
+        try:
+            from tabpfn import TabPFNClassifier
+        except ImportError as exc:
+            raise ImportError('base_classifier="tabpfn" needs: pip install tabpfn') from exc
+        return TabPFNClassifier(random_state=random_state)
+    return base_classifier
 
 
 def _model(frame, estimator):
@@ -251,23 +283,8 @@ def _metrics(model, X, y, scoring):
     return {"accuracy": float(accuracy), "roc_auc": float(auc)}
 
 
-def _evaluate(frame, y, splits, estimator, scoring, code, timeout, full_rows=None):
-    """Score ``code`` on every split; also replay it on ``full_rows`` if given.
-
-    Returns (mean metrics, per-split metrics, split schema, full-rows schema).
-    """
-    if code:
-        # Replay the complete program separately on each partition. Never create
-        # features on the full frame before splitting (aggregate leakage).
-        row_sets = [rows for split in splits for rows in split]
-        if full_rows is not None:
-            row_sets.append(full_rows)
-        outputs = _run_batch(code, frame, row_sets, timeout)
-        parts = list(zip(outputs[0:2 * len(splits):2], outputs[1:2 * len(splits):2]))
-        full_schema = list(outputs[-1].columns) if full_rows is not None else None
-    else:
-        parts = [(frame.iloc[t], frame.iloc[v]) for t, v in splits]
-        full_schema = list(frame.columns) if full_rows is not None else None
+def _score_parts(parts, y, splits, estimator, scoring):
+    """Fit and score the classifier on transformed (train, valid) split pairs."""
     scores, schema = [], None
     for (train_idx, valid_idx), (train, valid) in zip(splits, parts):
         if list(train.columns) != list(valid.columns):
@@ -278,12 +295,53 @@ def _evaluate(frame, y, splits, estimator, scoring, code, timeout, full_rows=Non
         model = _model(train, estimator)
         model.fit(train, y[train_idx])
         scores.append(_metrics(model, valid, y[valid_idx], scoring))
-    if full_schema is not None and full_schema != schema:
-        raise ValueError("full-training schema differs from validation schema")
     means = {key: float(np.mean([s[key] for s in scores])) for key in scores[0]}
     if not all(np.isfinite(v) for v in means.values()):
         raise ValueError("evaluation produced a nonfinite score")
     return means, scores, schema
+
+
+def _apply_block(block, parts, full, timeout):
+    """Run one code block on every cached split pair and the full training frame.
+
+    Each frame is transformed separately (no shared state), so validation rows
+    never see training rows. Returns the new parts and full frame.
+    """
+    frames = [frame for pair in parts for frame in pair] + [full]
+    outputs = _run_frames(block, frames, timeout)
+    new_parts = list(zip(outputs[0:-1:2], outputs[1:-1:2]))
+    new_full = outputs[-1]
+    if list(new_full.columns) != list(new_parts[0][0].columns):
+        raise ValueError("full-training schema differs from validation schema")
+    return new_parts, new_full
+
+
+def _deltas(candidate, current):
+    """Per-metric mean over splits of candidate minus current split scores."""
+    return {key: float(np.mean([c[key] - b[key] for c, b in zip(candidate, current)]))
+            for key in candidate[0]}
+
+
+def _column_reads(tree):
+    """Constant column names read through df[...] / df.loc[..., ...] in source order."""
+    reads, writes = [], set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "df":
+            key = node.slice
+            names = [key] if isinstance(key, ast.Constant) else list(key.elts) if isinstance(key, (ast.List, ast.Tuple)) else []
+            for item in names:
+                if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                    (writes.add if isinstance(node.ctx, ast.Store) else reads.append)(item.value)
+    return reads, writes
+
+
+def _check_columns(code, columns):
+    """Reject blocks that read columns which neither exist nor are created first."""
+    reads, writes = _column_reads(ast.parse(code))
+    missing = sorted({name for name in reads if name not in columns and name not in writes})
+    if missing:
+        raise ValueError(f"unknown columns {missing}; available columns: {list(columns)}")
+    return sorted(set(name for name in reads if name in columns))
 
 
 # ---------------------------------------------------------------------------
@@ -330,10 +388,13 @@ def build_prompt(*, dataset_description, target_name, column_summary, n_rows,
                  feedback_window=10):
     """Return the CAAFE prompt for the next code block."""
     metric_text = ", ".join(f"{k}={v:.4f}" for k, v in metrics.items())
+    description = (dataset_description or "").strip() or (
+        "No description was provided. Infer each column's meaning from its name, "
+        "dtype, and sample values, and state your assumptions in the comments.")
     return f"""\
 The dataframe `df` is loaded and in memory. Columns are also named attributes.
 Description of the dataset in `df` (column dtypes might be inaccurate):
-\"\"\"{dataset_description.strip()}\"\"\"
+\"\"\"{description}\"\"\"
 
 Columns in `df` (true feature dtypes listed here):
 {column_summary}
@@ -358,9 +419,16 @@ on held-out validation splits; the score is the mean of {', '.join(metrics)}. \
 A code block is kept only if it improves that score.
 Added columns can be used in later code blocks; dropped columns are not available anymore.
 
+Think step by step, in this order, for every added column, writing each step as a comment:
+1. State what the feature means and why it helps predict "{target_name}".
+2. List the existing columns it uses.
+3. Copy three sample values of each used column from the column list above.
+4. Only then write the code.
+
 Code formatting for each added column:
 # (Feature name and description)
 # Usefulness: (Why this adds useful real world knowledge to classify "{target_name}" according to dataset description and attributes.)
+# Used columns: ['a', 'b']
 # Input samples: (Three samples of the columns used in the following code, e.g. 'a': [1, 2, 3], 'b': [4, 5, 6])
 df['new_column'] = ...
 
@@ -373,6 +441,8 @@ Execution rules:
 - Preserve every row, the row order, and the index. Produce the same columns on unseen data.
 - Validation rows are transformed separately, so prefer row-wise expressions and fixed \
 domain thresholds over statistics learned from the data.
+- Your block runs on the output of the accepted code. Variables defined in earlier blocks \
+are not available; only the columns listed below are.
 - No imports, function definitions, lambdas, comprehensions, private attributes, or file/network access.
 - Allowed DataFrame/Series methods: {', '.join(sorted(_METHODS))}.
 - Allowed numpy members: {', '.join(sorted(_NUMPY))}. Allowed pandas functions: {', '.join(sorted(_PANDAS))}.
@@ -380,7 +450,7 @@ domain thresholds over statistics learned from the data.
 
 Current columns: {current_columns}
 Current validation score: {metric_text}
-Already accepted code (do not repeat it; it runs before your block):
+Already accepted code (do not repeat it; its output is your `df`):
 {accepted_code or '# none'}
 
 Feedback on previous code blocks:
@@ -389,13 +459,37 @@ Feedback on previous code blocks:
 Write the NEXT code block: generate one or a few useful features and/or drop redundant \
 columns, fixing any error reported above. Return a JSON object only:
 {{"code": "<python code following the formatting above>", \
-"features": [{{"name": "<created, modified or dropped column>", "explanation": "<domain rationale>"}}]}}"""
+"features": [{{"name": "<created, modified or dropped column>", \
+"explanation": "<one sentence: why it is useful>", "used_columns": ["<existing column>"]}}]}}"""
 
 
 # ---------------------------------------------------------------------------
 # Response parsing: JSON (preferred) or a paper-style ```python block.
 # ---------------------------------------------------------------------------
 _FENCE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
+
+
+_FIELD = re.compile(r"^(usefulness|used columns|input samples)\s*:\s*(.*)$", re.IGNORECASE)
+
+
+def _comment_fields(comments):
+    """Structured fields of the paper's comment template, when present."""
+    fields = {}
+    for comment in comments:
+        match = _FIELD.match(comment)
+        if not match:
+            if comment and "description" not in fields:
+                fields["description"] = comment
+            continue
+        key, value = match.group(1).lower(), match.group(2).strip()
+        if key == "usefulness":
+            fields["usefulness"] = value
+        elif key == "input samples":
+            fields["input_samples"] = value
+        else:
+            fields["used_columns"] = re.findall(r"['\"]([^'\"]+)['\"]", value) or \
+                [part.strip() for part in value.strip("[]").split(",") if part.strip()]
+    return fields
 
 
 def _explanations_from_comments(code):
@@ -423,8 +517,9 @@ def _explanations_from_comments(code):
             comments.append(stripped.lstrip("#").strip())
         elif number in by_line:
             explanation = " ".join(c for c in comments if c)
+            fields = _comment_fields(comments)
             for name in by_line[number]:
-                features.append({"name": str(name), "explanation": explanation})
+                features.append({"name": str(name), "explanation": explanation, **fields})
             comments = []
     if not features or not all(f["explanation"] for f in features):
         raise ValueError("explain every created or dropped column in a preceding comment")
@@ -474,6 +569,9 @@ class CAAFEResult:
     code: str
     output_columns: tuple
     timeout: float = 10.0
+    baseline_metrics: dict = None
+    best_metrics: dict = None
+    estimator: str = ""
 
     def transform(self, df):
         _validate_frame(df)
@@ -492,8 +590,10 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
     ``llm(prompt)`` returns either JSON with ``code`` (pandas Python) and
     ``features`` (name/explanation dicts), or a ```python block whose comments
     explain each added/dropped column (the paper's format). See README_CAAFE.md.
-    Default selection averages accuracy and ROC AUC over ``n_splits`` stratified
-    holdouts. Supply any sklearn classifier (e.g. TabPFN) as ``base_classifier``.
+    A block is kept when the average of mean(delta accuracy) and mean(delta ROC
+    AUC) over ``n_splits`` stratified holdouts exceeds ``min_improvement``.
+    ``base_classifier`` is any sklearn classifier, None (random forest), or
+    "tabpfn" (the paper's evaluator; requires the tabpfn package).
     """
     def __init__(self, llm, *, base_classifier=None, iterations=10, n_splits=10,
                  validation_size=0.25, scoring="caafe", min_improvement=0.0,
@@ -525,12 +625,12 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
         if (not isinstance(self.min_improvement, numbers.Real)
                 or not np.isfinite(self.min_improvement) or self.min_improvement < 0):
             raise ValueError("min_improvement must be nonnegative and finite")
-        if not isinstance(dataset_description, str) or not dataset_description.strip():
-            raise ValueError("provide a nonempty dataset_description")
+        if dataset_description is not None and not isinstance(dataset_description, str):
+            raise ValueError("dataset_description must be text or None")
         if self.scoring != "caafe":
             get_scorer(self.scoring)
 
-    def fit(self, X, y, *, dataset_description, _validation=None):
+    def fit(self, X, y, *, dataset_description=None, _validation=None):
         """Select features using training-only context, then fit on all X.
 
         Use an untouched test set for final performance assessment. Selection
@@ -540,8 +640,7 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
         _validate_frame(X)
         target = _validate_target(X, y)
         self._check_params(dataset_description)
-        estimator = (RandomForestClassifier(n_estimators=100, random_state=self.random_state)
-                     if self.base_classifier is None else self.base_classifier)
+        estimator = _base_estimator(self.base_classifier, self.random_state)
         if _validation is None:
             splits = list(StratifiedShuffleSplit(
                 n_splits=self.n_splits, test_size=self.validation_size,
@@ -561,9 +660,12 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
             context_frame = X
         train_rows = np.arange(len(X))
 
-        best_metrics, fold_scores, schema = _evaluate(
-            frame, labels, splits, estimator, self.scoring, "", self.timeout)
-        baseline_metrics = best_metrics.copy()
+        # Step 5 state: transformed split pairs and full training frame of the
+        # accepted program. Each candidate block runs on these, not on raw data.
+        parts = [(frame.iloc[t], frame.iloc[v]) for t, v in splits]
+        full = X.copy(deep=True)
+        best_metrics, fold_scores, schema = _score_parts(parts, labels, splits, estimator, self.scoring)
+        baseline_metrics, baseline_fold_scores = best_metrics.copy(), fold_scores
         best_score = baseline_score = float(np.mean(list(best_metrics.values())))
         column_summary = _describe_columns(
             context_frame, list(X.columns), self.sample_rows, self.random_state)
@@ -581,16 +683,25 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
             try:
                 block, explanations = _parse_response(response)
                 record.update(code=block, features=explanations)
-                candidate_code = code + "\n" + block if code else block
-                metrics, scores, candidate_schema = _evaluate(
-                    frame, labels, splits, estimator, self.scoring, candidate_code,
-                    self.timeout, full_rows=train_rows)
+                used = _check_columns(block, schema)
+                for feature in explanations:
+                    declared = feature.get("used_columns")
+                    if declared is not None and set(declared) - set(schema) - {f["name"] for f in explanations}:
+                        record.setdefault("warnings", []).append(
+                            f"{feature['name']}: declared columns {declared} not all available")
+                record["used_columns"] = used
+                candidate_parts, candidate_full = _apply_block(block, parts, full, self.timeout)
+                metrics, scores, candidate_schema = _score_parts(
+                    candidate_parts, labels, splits, estimator, self.scoring)
+                deltas = _deltas(scores, fold_scores)
+                improvement = float(np.mean(list(deltas.values())))
                 score = float(np.mean(list(metrics.values())))
                 record.update(metrics=metrics, fold_scores=scores, score=score,
-                              improvement=score - best_score)
-                if score > best_score + self.min_improvement:
-                    code, schema = candidate_code, candidate_schema
-                    best_metrics, best_score = metrics, score
+                              deltas=deltas, improvement=improvement)
+                if improvement > self.min_improvement:
+                    code = code + "\n" + block if code else block
+                    parts, full, schema = candidate_parts, candidate_full, candidate_schema
+                    best_metrics, best_score, fold_scores = metrics, score, scores
                     accepted.extend(explanations)
                     record["accepted"] = True
             except Exception as exc:
@@ -598,7 +709,8 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
             history.append(record)
 
         result = CAAFEResult(accepted, history, baseline_score, best_score,
-                             tuple(X.columns), code, tuple(schema), self.timeout)
+                             tuple(X.columns), code, tuple(schema), self.timeout,
+                             baseline_metrics, best_metrics, type(estimator).__name__)
         transformed = result.transform(X)
         model = _model(transformed, estimator)
         model.fit(transformed, target)
@@ -609,10 +721,10 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
         self.feature_names_in_ = np.asarray(X.columns, dtype=object)
         self.baseline_metrics_ = baseline_metrics
         self.best_metrics_ = best_metrics
-        self.baseline_fold_scores_ = fold_scores
+        self.baseline_fold_scores_ = baseline_fold_scores
         return self
 
-    def fit_pandas(self, df, target_column_name, dataset_description):
+    def fit_pandas(self, df, target_column_name, dataset_description=None):
         """Convenience entry point matching the original CAAFE usage style."""
         return self.fit(df.drop(columns=[target_column_name]), df[target_column_name],
                         dataset_description=dataset_description)
@@ -635,7 +747,7 @@ class CAAFEClassifier(ClassifierMixin, BaseEstimator):
         return self.model_.predict_proba(self.transform(X))
 
 
-def caafe_transform(X_train, y_train, X_valid, y_valid, *, dataset_description,
+def caafe_transform(X_train, y_train, X_valid, y_valid, *, dataset_description=None,
                     llm, iterations=10, estimator=None, scoring="caafe",
                     min_improvement=0.0, timeout=10.0, sample_rows=10):
     """Return transformed train/validation frames and a reusable CAAFEResult.
@@ -649,6 +761,40 @@ def caafe_transform(X_train, y_train, X_valid, y_valid, *, dataset_description,
     classifier.fit(X_train, y_train, dataset_description=dataset_description,
                    _validation=(X_valid, y_valid))
     return classifier.transform(X_train), classifier.transform(X_valid), classifier.result_
+
+
+def evaluate_caafe(X, y, llm, *, dataset_description=None, seeds=(0, 1, 2, 3, 4),
+                   test_size=0.5, base_classifier=None, **kwargs):
+    """The paper's final evaluation: stratified 50/50 splits over five seeds.
+
+    For each seed, fit the base classifier on raw training features and a
+    CAAFEClassifier (``llm`` and ``kwargs``) on the same rows, and score both on
+    the untouched test half. Returns one row per seed plus a "mean" row with
+    accuracy, ROC AUC, the deltas, and the number of accepted code blocks.
+    Costs ``iterations`` LLM calls per seed.
+    """
+    _validate_frame(X)
+    target = _validate_target(X, y)
+    rows = []
+    for seed in seeds:
+        splitter = StratifiedShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+        train, test = next(splitter.split(X, target))
+        y_train = y.iloc[train] if isinstance(y, pd.Series) else target[train]
+        estimator = _base_estimator(base_classifier, seed)
+        baseline = _model(X.iloc[train], estimator).fit(X.iloc[train], target[train])
+        before = _metrics(baseline, X.iloc[test], target[test], "caafe")
+        model = CAAFEClassifier(llm, base_classifier=base_classifier, random_state=seed, **kwargs).fit(
+            X.iloc[train], y_train, dataset_description=dataset_description)
+        after = _metrics(model.model_, model.transform(X.iloc[test]), target[test], "caafe")
+        rows.append({"seed": seed, "baseline_accuracy": before["accuracy"],
+                     "baseline_roc_auc": before["roc_auc"], "caafe_accuracy": after["accuracy"],
+                     "caafe_roc_auc": after["roc_auc"],
+                     "accepted_blocks": sum(h["accepted"] for h in model.result_.history)})
+    table = pd.DataFrame(rows)
+    table["delta_accuracy"] = table.caafe_accuracy - table.baseline_accuracy
+    table["delta_roc_auc"] = table.caafe_roc_auc - table.baseline_roc_auc
+    mean = table.drop(columns="seed").mean().to_dict()
+    return pd.concat([table, pd.DataFrame([{"seed": "mean", **mean}])], ignore_index=True)
 
 
 def make_openai_llm(model, *, client=None):
