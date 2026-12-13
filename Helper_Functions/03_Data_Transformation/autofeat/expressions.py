@@ -202,6 +202,18 @@ def _abs_correlation(values, others):
     return float(np.max(np.abs(correlations)))
 
 
+def _affine_key(values):
+    """Hash identifying a column up to affine rescaling (|corr| == 1)."""
+    centered = values - values.mean()
+    scale = np.abs(centered).max()
+    if scale <= 1e-12:
+        return None
+    normalized = centered / scale
+    pivot = normalized[np.argmax(np.abs(normalized) > 1e-6)]
+    normalized = np.round(normalized * np.sign(pivot), 8) + 0.  # + 0. folds -0.0 into 0.0
+    return hashlib.sha256(normalized.tobytes()).digest()
+
+
 def construct_features(base, inputs, *, steps, transformations, combinations_,
                        max_generated, max_candidates, min_finite_fraction, rng, include_pi,
                        parent_correlation=0.95, original_correlation=0.9):
@@ -213,12 +225,19 @@ def construct_features(base, inputs, *, steps, transformations, combinations_,
     (|corr| >= ``parent_correlation``), if it is a top-level sum/difference
     (a linear model already represents it), or if it is highly correlated with an
     original input (|corr| >= ``original_correlation``).
+
+    Constant columns and columns that equal an earlier feature up to an affine
+    rescaling (for example ``log(x**2)`` and ``log(x)``) are never admitted.
+    The ``max_generated`` budget is spread over the remaining steps, so an early
+    binary step cannot use it all and starve later steps.
     """
     features = list(inputs)
     known = {node.symbolic for node in features}
     cache, medians, history = {}, {}, []
     data = {node.name: evaluate_expression(node, base, cache) for node in inputs}
     selectable = set()
+    seen = {_affine_key(values) for values in data.values()} - {None}
+    rejected = {"constant": 0, "duplicate": 0}
 
     def admit(node):
         if node is None or not node.symbolic.free_symbols or node.symbolic in known:
@@ -234,8 +253,14 @@ def construct_features(base, inputs, *, steps, transformations, combinations_,
             return False
         median = float(np.median(values[finite]))
         filled = np.where(finite, values, median)
-        if np.std(filled) <= 1e-12:
+        key = _affine_key(filled)
+        if key is None or np.std(filled) <= 1e-12:
             cache.pop(node, None)
+            rejected["constant"] += 1
+            return False
+        if key in seen:
+            cache.pop(node, None)
+            rejected["duplicate"] += 1
             return False
         if node.name in data:
             raise ValueError("generated feature name collides with a base feature")
@@ -244,6 +269,7 @@ def construct_features(base, inputs, *, steps, transformations, combinations_,
             cache.pop(node, None)  # numerically identical to a parent: useless even to expand
             return False
         medians[node.name] = median
+        seen.add(key)
         known.add(node.symbolic)
         features.append(node)
         data[node.name] = filled
@@ -260,16 +286,22 @@ def construct_features(base, inputs, *, steps, transformations, combinations_,
         remaining = max_generated - (len(features) - len(inputs))
         if remaining <= 0:
             break
+        # Fair share of what is left; unused allowance carries to later steps.
+        allowance = remaining if step == steps else max(1, remaining // (steps - step + 1))
         candidates, total = _sample_operations(features, step, transformations, combinations_,
                                                max_candidates, rng, final=step == steps)
         accepted = 0
+        before = dict(rejected)
         for operation, operands in candidates:
-            if accepted >= remaining:
+            if accepted >= allowance:
                 break
             if admit(make_expression(operation, operands, step)):
                 accepted += 1
         history.append({"step": step, "type": "unary" if step % 2 else "binary",
-                        "enumerated": total, "sampled": len(candidates), "accepted": accepted})
+                        "enumerated": total, "sampled": len(candidates), "accepted": accepted,
+                        "allowance": allowance,
+                        "constant": rejected["constant"] - before["constant"],
+                        "duplicate": rejected["duplicate"] - before["duplicate"]})
     originals = [data[node.name] for node in inputs]
     pool = [node for node in features[len(inputs):] if node.name in selectable
             and _abs_correlation(data[node.name], originals) < original_correlation]

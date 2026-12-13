@@ -1,6 +1,7 @@
 """Offline tests for symbolic generation, noise selection, and linear prediction."""
 import importlib.util
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -12,13 +13,15 @@ from sklearn.metrics import r2_score
 
 if __package__:
     from .autofeat_transform import AutoFeatRegressor, AutoFeatClassifier, autofeat_transform
+    from . import selection as selection_module
     from .selection import FeatureSelector, _noise_counts
-    from .expressions import (Expression, construct_features, evaluate_expression,
+    from .expressions import (Expression, _affine_key, construct_features, evaluate_expression,
                               make_expression, parse_units, pi_groups)
 else:
     from autofeat_transform import AutoFeatRegressor, AutoFeatClassifier, autofeat_transform
+    import selection as selection_module
     from selection import FeatureSelector, _noise_counts
-    from expressions import (Expression, construct_features, evaluate_expression,
+    from expressions import (Expression, _affine_key, construct_features, evaluate_expression,
                              make_expression, parse_units, pi_groups)
 
 
@@ -142,7 +145,9 @@ class AutoFeatTests(unittest.TestCase):
             AutoFeatRegressor().predict(X)
         with self.assertRaises(ValueError):
             AutoFeatRegressor().fit(X.assign(response=y), y)
-        for kwargs in ({"feateng_steps": 0}, {"transformations": ("invalid",)}, {"max_samples": 2}):
+        for kwargs in ({"feateng_steps": 0}, {"transformations": ("invalid",)}, {"max_samples": 2},
+                       {"max_gb": 0}, {"solver": "sgd"}, {"validation_fraction": 1.},
+                       {"group_by": "x"}, {"group_by": ["missing"]}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 AutoFeatRegressor(**kwargs).fit(X, y)
 
@@ -203,6 +208,104 @@ class AutoFeatTests(unittest.TestCase):
         self.assertAlmostEqual(terms["x0*x1"], 3., delta=0.1)
         self.assertGreater(r2_score(y.iloc[600:], model.predict(X.iloc[600:])), 0.999)
         self.assertGreater(sum(abs(w) < 1e-12 for w in model.coef_), 0)  # lasso zeroes unused columns
+
+
+    def test_noise_columns_are_distinct_and_lars_failure_falls_back(self):
+        rng = np.random.default_rng(0)
+        X = pd.DataFrame(rng.normal(size=(200, 4)), columns=list("abcd"))
+        y = pd.Series(2 * X.a + rng.normal(0, 0.1, 200), name="y")
+        designs = []
+        original = selection_module._importance
+
+        def capture(Z, *args):
+            designs.append(Z)
+            return original(Z, *args)
+        with patch.object(selection_module, "_importance", side_effect=capture):
+            FeatureSelector(selection_runs=1, noise_features=9).fit(X, y)
+        # 4 real + 9 shuffled (cycled over columns) + 9 Gaussian, all independent.
+        widest = max(designs, key=lambda Z: Z.shape[1])
+        self.assertEqual(np.linalg.matrix_rank(widest), widest.shape[1])
+        with patch.object(selection_module.LassoLarsCV, "fit", side_effect=ValueError("lars")):
+            selector = FeatureSelector(selection_runs=1, solver="lars").fit(X, y)
+        self.assertIn("a", selector.selected_features_)
+        messages = [m for record in selector.history_ for m in record["warnings"]]
+        self.assertTrue(any("LassoLarsCV failed" in m for m in messages))
+
+    def test_affine_duplicates_constants_and_step_budget(self):
+        x = np.linspace(1., 3., 30)
+        self.assertEqual(_affine_key(x), _affine_key(2 * x + 1))
+        self.assertEqual(_affine_key(x), _affine_key(-x))
+        self.assertNotEqual(_affine_key(x), _affine_key(x ** 2))
+        self.assertIsNone(_affine_key(np.ones(30)))
+        frame = pd.DataFrame({"a": x, "b": np.sin(x) + 2})
+        # log(a**2) == 2 log(a): an affine duplicate under a different formula.
+        nodes, _, _, history = self._construct(frame, steps=3, transformations=("log", "square"),
+                                               combinations_=("multiply",))
+        formulas = {str(node.symbolic) for node in nodes}
+        self.assertFalse({"log(x0**2)", "2*log(x0)"}.issubset(formulas))
+        self.assertGreater(sum(h.get("duplicate", 0) for h in history), 0)
+        wide = pd.DataFrame(np.random.default_rng(0).uniform(1, 2, (40, 6)), columns=list("abcdef"))
+        _, _, _, history = self._construct(wide, steps=3, transformations=("log", "sqrt"),
+                                           combinations_=("multiply",), max_generated=30)
+        steps = [h for h in history if isinstance(h["step"], int)]
+        self.assertEqual(steps[0]["allowance"], 10)          # 30 spread over three steps
+        self.assertGreater(steps[2]["accepted"], 0)           # the last step is not starved
+        X = pd.DataFrame({"a": np.random.default_rng(1).uniform(1, 2, 200)})
+        y = pd.Series(X.a ** 2, name="y")
+        tiny = AutoFeatRegressor(feateng_steps=1, max_gb=3e-6, selection_runs=1).fit(X, y)
+        budget = tiny.generation_history_[-1]
+        self.assertEqual(budget["step"], "budget")
+        self.assertEqual(budget["memory_cap"], int(3e-6 * 2**30 // (16 * 200)))
+
+    def test_depth_guard_drops_unneeded_complexity(self):
+        rng = np.random.default_rng(0)
+        X = pd.DataFrame({"a": rng.uniform(0.5, 3, 800), "b": rng.uniform(0.5, 3, 800)})
+        product = AutoFeatRegressor(feateng_steps=2, random_state=0).fit(
+            X, pd.Series(X.a * X.b + rng.normal(0, 0.05, 800), name="y"))
+        self.assertEqual(product.selected_depth_, 2)
+        self.assertIn("a*b", product.model_formula_)
+        scores = {record["depth"]: record for record in product.step_scores_}
+        self.assertTrue(scores[2]["chosen"])
+        self.assertEqual(scores[0]["features"], ["a", "b"])  # plain linear reference
+        self.assertLess(scores[2]["holdout_loss"], scores[0]["holdout_loss"])
+        # Deeper columns that are pure noise: the one-standard-error rule keeps depth 0.
+        noise = pd.DataFrame(rng.normal(size=(800, 4)), columns=[f"n{i}" for i in range(4)])
+        design = pd.concat([X, noise], axis=1)
+        target = (2 * X.a + rng.normal(0, 1., 800)).to_numpy()
+        depth, scores = AutoFeatRegressor()._choose_depth(
+            design, target, np.arange(600), np.arange(600, 800), list(design.columns),
+            {"a": 0, "b": 0, **{c: 2 for c in noise}}, ["a", "b"])
+        self.assertEqual(depth, 0)
+        self.assertEqual([r["depth"] for r in scores], [0, 1, 2])
+        self.assertGreaterEqual(scores[2]["train_r2"], scores[0]["train_r2"])  # deeper always fits training better
+        unguarded = AutoFeatRegressor(feateng_steps=2, validation_fraction=0, random_state=0).fit(
+            X, pd.Series(X.a * X.b, name="y"))
+        self.assertEqual(unguarded.step_scores_, [])
+
+    def test_l1_classifier_group_aggregates_and_formula(self):
+        rng = np.random.default_rng(0)
+        # 200 numeric store IDs: too many levels to one-hot, meaningless as a number.
+        stores = rng.integers(0, 200, 2000)
+        level = rng.normal(size=200) * 2
+        X = pd.DataFrame({"store": stores, "price": level[stores] + rng.normal(size=2000)})
+        y = pd.Series(3 * level[stores] + rng.normal(0, 0.3, 2000), name="y")
+        model = AutoFeatRegressor(feateng_steps=1, transformations=("square",), group_by=["store"],
+                                  random_state=0).fit(X, y)
+        descriptions = {d["formula"] for d in model.feature_definitions_}
+        self.assertIn("mean(price | store)", descriptions)
+        self.assertIn("share(store)", descriptions)
+        self.assertIn("mean(price | store)", model.model_formula_)
+        group_column = next(d["name"] for d in model.feature_definitions_ if d["formula"] == "mean(price | store)")
+        unseen = model.transform(pd.DataFrame({"store": [9999], "price": [0.]}))
+        self.assertAlmostEqual(unseen[group_column].iloc[0], X.price.mean())
+        seen = model.transform(X.iloc[:1])[group_column].iloc[0]
+        members = X.price[X.store == X.store.iloc[0]]
+        self.assertAlmostEqual(seen, (members.sum() + 10 * X.price.mean()) / (len(members) + 10))
+        C = pd.DataFrame({"u": rng.normal(size=400), "v": rng.normal(size=400)})
+        labels = pd.Series((C.u * C.v > 0).astype(int), name="label")
+        classifier = AutoFeatClassifier(feateng_steps=2, transformations=(), random_state=0).fit(C, labels)
+        self.assertEqual(classifier.model_.penalty, "l1")
+        self.assertIn("u*v", classifier.model_formula_)
 
 
 if __name__ == "__main__":
