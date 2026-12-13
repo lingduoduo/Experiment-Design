@@ -31,19 +31,28 @@ def quality(values, y, bins=10):
     return {"iv": float(iv), "ks": float(ks), "missing_rate": missing_rate}
 
 
-MIN_THRESHOLDS = {"iv": 0.005, "ks": 0.005}
+MIN_THRESHOLDS = {"iv": 0.02, "ks": 0.05}
 
 
-def calibrate_thresholds(y, count, quantile, rng):
+def calibrate_thresholds(y, count, quantile, rng, floors=None):
+    """Noise-calibrated IV/KS thresholds, never below the given floors.
+
+    Default floors follow the paper's feature cards (IV > 0.02, KS > 0.05):
+    with very large samples the noise quantile approaches zero and would
+    otherwise admit features with negligible signal.
+    """
+    floors = MIN_THRESHOLDS if floors is None else floors
     results = []
     for index in range(count):
         values = (rng.normal(size=len(y)) if index % 3 == 0 else
                   rng.uniform(size=len(y)) if index % 3 == 1 else rng.integers(0, 2, len(y)))
         results.append(quality(values, y))
-    # Floors from the reference configuration: with very large samples the noise
-    # quantile can approach zero, admitting features with negligible signal.
-    return {key: max(float(np.quantile([r[key] for r in results], quantile)), MIN_THRESHOLDS[key])
-            for key in ("iv", "ks")}
+    thresholds = {}
+    for key in ("iv", "ks"):
+        noise = float(np.quantile([r[key] for r in results], quantile))
+        thresholds[key] = max(noise, floors[key])
+        thresholds[f"noise_{key}"] = noise
+    return thresholds
 
 
 def statistical_check(values, y, accepted, thresholds, max_missing, max_correlation):
