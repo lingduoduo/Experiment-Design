@@ -15,6 +15,10 @@ class FeatureProgram:
     fingerprint: str
     generation: int = -1
     parents: tuple = ()
+    island: int = -1
+    program_columns: tuple = ()
+    features: dict = field(default_factory=dict)
+    rejected: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -42,6 +46,10 @@ class IslandMemory:
         for program in self.programs:
             groups.setdefault(program.score, []).append(program)
         return groups
+
+    def top_k(self, count):
+        """The ``count`` best programs, presented in ascending fitness order."""
+        return sorted(self.programs[:count], key=lambda p: p.score)
 
     def sample(self, count, rng, temperature=0.1, period=10000):
         """Sample score clusters with annealed Boltzmann probabilities.
