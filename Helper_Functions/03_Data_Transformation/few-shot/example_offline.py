@@ -15,15 +15,17 @@ class DemoLLM:
     def __call__(self, text):
         self.calls += 1
         prompt = json.loads(text)
-        if prompt["stage"] == "extract_rules":
-            return json.dumps({"rules": [
-                {"id": f"class{item['class_index']}", "class_index": item["class_index"],
-                 "condition": "positive" if item["label"] == "high" else "nonpositive",
-                 "explanation": "The measurement sign defines the class."}
-                for item in prompt["classes"]]})
-        return json.dumps({"code": "\n".join(
-            f"out[{r['id']!r}] = (df['measurement'] {'>' if r['condition'] == 'positive' else '<='} 0).fillna(False).astype(int)"
-            for r in prompt["rules"])})
+        if prompt["stage"] == "analyze_features":  # step 1: no examples are shown
+            return json.dumps({"feature_analysis": [
+                {"feature": "measurement", "relationship": "Positive values indicate the high regime."}]})
+        # Step 2: single-feature rules in the constrained grammar; they compile
+        # without a translation call.
+        return json.dumps({"rules": [
+            {"id": f"class{item['class_index']}", "class_index": item["class_index"],
+             "feature": "measurement",
+             "condition": "measurement > 0" if item["label"] == "high" else "measurement <= 0",
+             "explanation": "The measurement sign defines the class."}
+            for item in prompt["classes"]]})
 
 
 def main():
@@ -37,6 +39,8 @@ def main():
     print("Generated binary features:")
     print(model.transform(unseen))
     print("Predictions:", model.predict(unseen))
+    print("Rules:", [(r["condition"], r["parsed"]) for r in model.members_[0].rules])
+    print("Generated code:\n" + model.members_[0].code)
     print("Probabilities:", np.round(model.predict_proba(unseen), 4))
     print("LLM calls during fitting:", calls_after_fit)
     print("LLM calls during inference:", llm.calls - calls_after_fit)
