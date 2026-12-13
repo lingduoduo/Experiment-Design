@@ -56,6 +56,8 @@ engineer = OpenFETransformer(
     early_stopping_rounds=5,   # None disables early stopping
     random_state=42,
     n_jobs=4,                  # candidate-scoring threads; results do not depend on it
+    candidate_batch_size=32,   # bounded shared feature calculations
+    ordinal_features=None,     # infer numeric ordinal columns; () disables this
 )
 Z_train = engineer.fit_transform(X_train, y_train)
 Z_test = engineer.transform(X_test)
@@ -128,13 +130,15 @@ You can instead train any suitable downstream model on `Z_train` yourself.
 
 ## Search and reduction
 
-1. Enumerate typed first-order feature trees from the original columns. Later
-   orders can combine original features with previously selected trees.
+1. Enumerate typed first-order feature trees from the original columns, with
+   numeric ordinal columns available in both numeric and categorical roles as
+   described in Appendix D.2 of the paper. Later orders can combine original
+   features with previously selected trees.
 2. Reservoir-sample at most `max_candidates` trees per order. This bounds the
    candidate list, rather than selecting an enumeration prefix.
 3. Cross-fit the baseline LightGBM model over `n_folds` folds of the training
-   rows, as the paper does for its initial scores. Each training row gets the
-   margin of the fold model that never saw it; validation rows get the average of
+   rows. Each training row gets the margin of a model that did not train on that
+   row; validation rows get the average of
    the same fold models, so both come from models of equal strength. Each fold
    model early-stops on its own held-out fold (training rows only). Margins are
    cached; the baseline is not refitted per candidate.
@@ -144,6 +148,9 @@ You can instead train any suitable downstream model on `Z_train` yourself.
    margins explicitly, then measure validation loss reduction. This is actual
    incremental FeatureBoost, not retraining an augmented base model per candidate.
    Candidates are scored in `n_jobs` threads with single-threaded LightGBM.
+   A deterministic producer calculates shared operands in bounded batches and
+   removes duplicate/constant outputs **before fitting correction models**. A bad
+   feature is isolated without dropping valid trees from the same batch.
 5. Over `pruning_rounds`, increase nested training/validation budgets geometrically
    to the full split, remove constant/equal-valued candidates, and keep the top
    half by incremental loss reduction. The last round requires positive improvement.
@@ -185,10 +192,19 @@ Pass an `operators` tuple to narrow the search. Supported names are:
 | Category + numeric | `group_mean`, `group_median`, `group_min`, `group_max`, `group_std`, `group_rank` |
 
 Noncommutative operations enumerate both operand orders. Commutative operations
-avoid symmetric duplicates. Numeric transformations of categorical codes are not
-implicitly generated; explicitly cast integer-coded categories to pandas category
-or string dtype before fitting. Datetime columns are treated as categorical;
-extract meaningful calendar components before search if needed.
+avoid symmetric duplicates. By default, `ordinal_features=None` infers numeric
+columns with fewer than 100 distinct sub-training values and offers them in both
+roles, following the paper's ordinal-feature treatment. These categorical views
+are search metadata; they do not duplicate original baseline/output columns.
+`ordinal_features=("age_band",)` explicitly chooses numeric ordinal columns;
+`ordinal_features=()` disables inference and preserves the earlier numeric-only
+search behavior. Inspect inferred names in `ordinal_features_`.
+
+Categorical/string columns remain categorical. Cast arbitrary numeric identifiers
+to category/string when their numeric ordering has no meaning. Datetime columns
+are treated as categorical; extract meaningful calendar components before search.
+Only the training partition determines automatic ordinal inference, and its
+presence changes the candidate pool under a fixed `max_candidates` cap.
 
 Division by zero, invalid logs/roots, and infinities become NaN; native LightGBM
 handles missing values. Categorical combinations use unambiguous typed keys.
@@ -209,7 +225,15 @@ that can retain an earlier representation. The default search is first order;
 set `max_order` above 1 to search selected higher-order combinations.
 
 Candidate values are computed lazily on each pruning budget, rather than storing
-the entire candidate matrix. Cost is dominated by candidate scoring (parallel) and
+the entire candidate matrix. `candidate_batch_size=32` controls shared calculation
+size, and bounded thread predispatch limits outstanding work. Smaller batches use
+less preparation memory; larger batches reuse more operands. Duplicate
+representatives and score ordering are deterministic across batch/thread counts.
+Transforming new rows evaluates only selected trees and their dependencies, while
+returning original columns directly. Identity fallback performs no category
+serialization.
+
+Cost is dominated by candidate scoring (parallel) and
 cross-fitted baseline refits: `n_folds` models for the initial baseline and for
 each greedy confirmation trial. The retained joint stage can still consume substantial
 memory. Reservoir sampling bounds storage but still traverses the typed enumeration;
@@ -230,3 +254,25 @@ multiclass FeatureBoost, identical results for any `n_jobs`, classification/
 regression prediction, input checks, and fallback.
 LightGBM-dependent tests are skipped if that dependency is absent; operator tests
 remain available.
+
+## Local optimization benchmark
+
+`benchmark_openfe.py` times two seeded synthetic fixtures (1,500 rows, three
+repetitions) and counts FeatureBoost calls. The measured medians for this change:
+
+| Fixture | Before | After | FeatureBoost calls | Selection / validation loss |
+| --- | ---: | ---: | --- | --- |
+| Duplicate-heavy numeric | 0.268 s | 0.111 s | 81 → 18 | Identical |
+| Mixed numeric/categorical | 0.622 s | 0.545 s | 204 → 204 | Identical |
+
+This is about 2.4× and 1.14× faster on these local fixtures. It is not the paper's
+benchmark, and timings vary with hardware, dependencies, and data. The JSON
+artifact records measurements and the baseline commit. These fixtures contain
+continuous numeric inputs, so the comparison measures execution changes without
+changing the candidate pool through ordinal inference.
+
+```sh
+python benchmark_openfe.py --repeat 3
+# Compare with a baseline source snapshot containing the three implementation modules:
+python benchmark_openfe.py --source-dir /path/to/baseline --repeat 3
+```
