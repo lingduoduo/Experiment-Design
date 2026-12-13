@@ -111,12 +111,17 @@ def cross_fitted_margins(X_train, y, X_valid, params, rounds, task, n_folds, ran
     return margins_train, margins_valid
 
 
-def objective_loss(y, raw, task, n_classes):
+def row_losses(y, raw, task, n_classes):
+    """Per-row objective loss at raw margins."""
     if task == "regression":
-        return float(np.mean((np.asarray(y) - raw) ** 2))
+        return (np.asarray(y) - raw) ** 2
     if n_classes == 2:
-        return float(np.mean(np.logaddexp(0, raw) - y * raw))
-    return float(np.mean(logsumexp(raw, axis=1) - raw[np.arange(len(y)), y]))
+        return np.logaddexp(0, raw) - y * raw
+    return logsumexp(raw, axis=1) - raw[np.arange(len(y)), y]
+
+
+def objective_loss(y, raw, task, n_classes):
+    return float(np.mean(row_losses(y, raw, task, n_classes)))
 
 
 def feature_boost(train, valid, y_train, y_valid, base_train, base_valid,

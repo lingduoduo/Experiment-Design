@@ -12,8 +12,9 @@ NUMERIC_UNARY = ("abs", "log", "sqrt", "square", "sigmoid", "round", "residual")
 NUMERIC_COMMUTATIVE = ("add", "multiply", "minimum", "maximum")
 NUMERIC_ORDERED = ("subtract", "divide")
 GROUP_NUMERIC = ("group_mean", "group_median", "group_min", "group_max", "group_std", "group_rank")
+TEXT_UNARY = ("text_length", "word_count")
 ALL_OPERATORS = NUMERIC_UNARY + NUMERIC_COMMUTATIVE + NUMERIC_ORDERED + GROUP_NUMERIC + (
-    "frequency", "combine", "combine_frequency", "group_nunique")
+    "frequency", "combine", "combine_frequency", "group_nunique") + TEXT_UNARY
 
 
 @dataclass(frozen=True)
@@ -40,9 +41,35 @@ class FeatureNode:
         return "openfe_" + hashlib.sha256(self.formula.encode()).hexdigest()[:16]
 
 
-def leaves(X):
+def text_columns(X, columns=None, min_length=20, min_unique_ratio=0.5):
+    """Free-text columns: excluded from grouping/combination, offered text operators.
+
+    None infers non-numeric columns whose nonmissing training strings average at
+    least ``min_length`` characters and are mostly distinct. These behave like
+    unbounded-cardinality categories, so grouping by them only memorizes rows.
+    An explicit sequence overrides inference; an empty sequence disables it.
+    """
+    candidates = [c for c in X if not pd.api.types.is_numeric_dtype(X[c])]
+    if columns is not None:
+        if isinstance(columns, str):
+            raise ValueError("text_features must be a sequence of column names, not text")
+        columns = tuple(columns)
+        if len(set(columns)) != len(columns) or not set(columns).issubset(candidates):
+            raise ValueError("text_features must contain unique non-numeric training column names")
+        return columns
+    found = []
+    for c in candidates:
+        values = X[c].dropna().astype(str)
+        if len(values) and values.str.len().mean() >= min_length and \
+                values.nunique() >= min_unique_ratio * len(values):
+            found.append(c)
+    return tuple(found)
+
+
+def leaves(X, text=()):
     return [FeatureNode("column", column=c,
-            kind="numeric" if pd.api.types.is_numeric_dtype(X[c]) else "categorical") for c in X]
+            kind="numeric" if pd.api.types.is_numeric_dtype(X[c]) else
+                 "text" if c in text else "categorical") for c in X]
 
 
 def ordinal_views(X, columns=None):
@@ -68,6 +95,7 @@ def generate_candidates(features, order, operators):
     """Enumerate typed trees, avoiding redundant commutative operand orders."""
     numeric = [node for node in features if node.kind == "numeric"]
     categorical = [node for node in features if node.kind == "categorical"]
+    text = [node for node in features if node.kind == "text"]
     def node(op, inputs, kind="numeric"):
         result = FeatureNode(op, tuple(inputs), kind=kind)
         return result if result.order == order else None
@@ -79,8 +107,11 @@ def generate_candidates(features, order, operators):
         elif op in NUMERIC_ORDERED:
             arguments = permutations(numeric, 2)
         elif op == "frequency":
-            # The paper applies frequency encoding to every feature type.
-            arguments = ((n,) for n in features)
+            # The paper applies frequency encoding to every feature type
+            # except free text, whose frequencies are almost all 1/n.
+            arguments = ((n,) for n in features if n.kind != "text")
+        elif op in TEXT_UNARY:
+            arguments = ((n,) for n in text)
         elif op in ("combine", "combine_frequency"):
             arguments = combinations(categorical, 2)
         elif op in GROUP_NUMERIC:
@@ -123,12 +154,15 @@ def _combine(left, right):
     return joined.where(present, None).astype(object)
 
 
-def _group_rank(keys, values, mapping):
-    """Percentile of each value within its training group, one searchsorted per group."""
+def _group_rank(keys, values, mapping, default=None):
+    """Percentile of each value within its training group, one searchsorted per group.
+
+    Keys without their own reference (unseen or long-tail) use ``default`` when given.
+    """
     result = np.full(len(keys), np.nan)
     numbers = values.to_numpy(dtype=float)
     for key, positions in keys.groupby(keys.to_numpy(), sort=False).indices.items():
-        reference = mapping.get(key)
+        reference = mapping.get(key, default)
         if reference is None or not len(reference):
             continue
         ranks = np.searchsorted(reference, numbers[positions], side="right") / len(reference)
@@ -137,10 +171,57 @@ def _group_rank(keys, values, mapping):
     return pd.Series(result, index=keys.index)
 
 
+def _group_statistic(keys, values, op, min_group_size, smoothing):
+    """Training mapping plus a fallback for long-tail and unseen groups.
+
+    Groups with fewer than ``min_group_size`` rows are pooled into one tail
+    bucket. Statistics of the remaining groups are shrunk toward the global
+    statistic with weight n / (n + smoothing) (empirical Bayes). Unseen and
+    tail keys receive the pooled tail statistic, or the global statistic when
+    no group is rare. With the defaults (1, 0) this is the raw group statistic
+    and unseen keys map to NaN.
+    """
+    data = pd.DataFrame({"key": keys.to_numpy(), "value": values.to_numpy()}).dropna(subset=["key"])
+    statistic = op.removeprefix("group_")
+    legacy = min_group_size <= 1 and smoothing <= 0
+    sizes = data.groupby("key").size()
+    rare = set(sizes.index[sizes < min_group_size])
+    tail = data[data["key"].isin(rare)]
+    common = data[~data["key"].isin(rare)]
+    if op == "group_rank":
+        mapping = {key: np.sort(group.dropna().to_numpy(dtype=float))
+                   for key, group in common.groupby("key")["value"]}
+        source = tail if len(tail) else data
+        default = None if legacy else np.sort(source["value"].dropna().to_numpy(dtype=float))
+        return mapping, default
+    grouped = common.groupby("key")["value"]
+    raw = grouped.agg(statistic)
+    if legacy:
+        return raw.to_dict(), np.nan
+    if statistic == "nunique":
+        overall = float(data.groupby("key")["value"].nunique().mean()) if len(data) else np.nan
+        pooled = float(tail.groupby("key")["value"].nunique().mean()) if len(tail) else overall
+    else:
+        overall = float(data["value"].agg(statistic)) if data["value"].notna().any() else np.nan
+        pooled = float(tail["value"].agg(statistic)) if tail["value"].notna().any() else overall
+    counts = grouped.count().astype(float)
+    weight = counts / (counts + smoothing) if smoothing > 0 else pd.Series(1.0, index=counts.index)
+    shrunk = weight * raw.astype(float) + (1 - weight) * overall
+    # Statistics undefined for a group (e.g. std of one row) fall back to the prior.
+    shrunk = shrunk.fillna(overall)
+    return shrunk.to_dict(), (overall if np.isnan(pooled) else pooled)
+
+
 class FeatureEvaluator:
-    """Fit a feature DAG on training predictors, then freeze all learned mappings."""
-    def __init__(self, nodes):
+    """Fit a feature DAG on training predictors, then freeze all learned mappings.
+
+    ``min_group_size`` and ``smoothing`` control long-tail group statistics
+    (see ``_group_statistic``); they only matter when fitting.
+    """
+    def __init__(self, nodes, min_group_size=1, smoothing=0.0):
         self.nodes = tuple(nodes)
+        self.min_group_size = min_group_size
+        self.smoothing = smoothing
 
     def fit_transform(self, X):
         self.state_ = {}
@@ -158,8 +239,14 @@ class FeatureEvaluator:
                 return cache[node]
             op = node.operator
             if op == "column":
-                values = (pd.to_numeric(X[node.column]).astype(float)
-                          if node.kind == "numeric" else _category(X[node.column]))
+                if node.kind == "numeric":
+                    values = pd.to_numeric(X[node.column]).astype(float)
+                elif node.kind == "text":
+                    raw = X[node.column]
+                    values = raw.astype(object).where(raw.notna(), None).map(
+                        lambda v: v if v is None else str(v))
+                else:
+                    values = _category(X[node.column])
             else:
                 args = [evaluate(child) for child in node.inputs]
                 a = args[0]
@@ -172,6 +259,8 @@ class FeatureEvaluator:
                     elif op == "sigmoid": values = pd.Series(expit(a.to_numpy()), index=X.index)
                     elif op == "round": values = a.round()
                     elif op == "residual": values = a - np.floor(a)
+                    elif op == "text_length": values = a.str.len().astype(float)
+                    elif op == "word_count": values = a.str.split().str.len().astype(float)
                     elif op == "add": values = a + args[1]
                     elif op == "subtract": values = a - args[1]
                     elif op == "multiply": values = a * args[1]
@@ -188,19 +277,16 @@ class FeatureEvaluator:
                     elif op.startswith("group_"):
                         b = args[1]
                         if fitting:
-                            data = pd.DataFrame({"key": a.to_numpy(), "value": b.to_numpy()})
-                            if op == "group_rank":
-                                mapping = {key: np.sort(group.dropna().to_numpy(dtype=float))
-                                           for key, group in data.groupby("key")["value"]}
-                            else:
-                                statistic = op.removeprefix("group_")
-                                mapping = data.groupby("key")["value"].agg(statistic).to_dict()
-                            self.state_[node] = mapping
-                        mapping = self.state_[node]
+                            self.state_[node] = _group_statistic(
+                                a, b, op, self.min_group_size, self.smoothing)
+                        mapping, default = self.state_[node]
                         if op == "group_rank":
-                            values = _group_rank(a, b, mapping)
+                            values = _group_rank(a, b, mapping, default)
                         else:
                             values = a.map(mapping).astype(float)
+                            if not np.isnan(default):
+                                # Unseen and long-tail keys get the pooled prior; missing keys stay NaN.
+                                values = values.where(values.notna() | a.isna(), default)
                     else:
                         raise ValueError(f"unknown operator: {op}")
             if node.kind == "numeric":
