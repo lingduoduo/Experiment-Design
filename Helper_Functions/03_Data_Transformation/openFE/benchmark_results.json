@@ -1,0 +1,95 @@
+{
+  "description": "Local synthetic timing fixtures; not a reproduction of paper benchmarks.",
+  "baseline_commit": "5628f657323cb6d0093a0cdd8fbc34937156ce66",
+  "environment": {
+    "python": "3.12.2",
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "lightgbm": "4.6.0",
+    "pandas": "2.2.2",
+    "numpy": "1.26.4"
+  },
+  "rows": 1500,
+  "repeats": 3,
+  "fixtures": {
+    "duplicates": {
+      "before": {
+        "seconds_median": 0.2676875419983844,
+        "seconds": [
+          0.4180595829984668,
+          0.2676875419983844,
+          0.2494770419998531
+        ],
+        "feature_boost_calls": [
+          81,
+          81,
+          81
+        ],
+        "best_loss": 0.590283862446999,
+        "baseline_loss": 0.590283862446999,
+        "selected": []
+      },
+      "after": {
+        "seconds_median": 0.11094095799853676,
+        "seconds": [
+          0.26878158299950883,
+          0.11094095799853676,
+          0.11003012499895704
+        ],
+        "feature_boost_calls": [
+          18,
+          18,
+          18
+        ],
+        "best_loss": 0.590283862446999,
+        "baseline_loss": 0.590283862446999,
+        "selected": []
+      }
+    },
+    "mixed": {
+      "before": {
+        "seconds_median": 0.6223314999988361,
+        "seconds": [
+          0.6339864590008801,
+          0.6107294160010497,
+          0.6223314999988361
+        ],
+        "feature_boost_calls": [
+          204,
+          204,
+          204
+        ],
+        "best_loss": 0.6391921621480862,
+        "baseline_loss": 0.6635722175040246,
+        "selected": [
+          {
+            "name": "openfe_5fa9172972cb68f1",
+            "formula": "multiply('x0', 'x1')",
+            "order": 1
+          }
+        ]
+      },
+      "after": {
+        "seconds_median": 0.5450215830005618,
+        "seconds": [
+          0.6399084580007184,
+          0.540429166998365,
+          0.5450215830005618
+        ],
+        "feature_boost_calls": [
+          204,
+          204,
+          204
+        ],
+        "best_loss": 0.6391921621480862,
+        "baseline_loss": 0.6635722175040246,
+        "selected": [
+          {
+            "name": "openfe_5fa9172972cb68f1",
+            "formula": "multiply('x0', 'x1')",
+            "order": 1
+          }
+        ]
+      }
+    }
+  }
+}

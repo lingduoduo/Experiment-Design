@@ -1,0 +1,440 @@
+{
+ "description": "Held-out test AUC on synthetic fixtures (benchmark_quality.py, 3 seeds, 2000 train / 2000 test rows); not a reproduction of paper benchmarks. Configurations ran concurrently, so seconds are relative.",
+ "baseline_commit": "ba02c15",
+ "environment": {
+  "python": "3.12.2",
+  "lightgbm": "4.6.0",
+  "pandas": "2.2.2",
+  "numpy": "1.26.4"
+ },
+ "configurations": {
+  "baseline": {
+   "kwargs": {},
+   "fixtures": {
+    "interaction": {
+     "mean_test_auc": 0.7533,
+     "mean_seconds": 1.94,
+     "mean_selected": 3.67,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.7351,
+       "seconds": 2.03,
+       "selected": [
+        "multiply('x0', 'x1')",
+        "divide('x0', 'x4')",
+        "residual('x7')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.7525,
+       "seconds": 1.9,
+       "selected": [
+        "multiply('x0', 'x1')",
+        "add('x4', 'x6')",
+        "divide('x1', 'x0')",
+        "subtract('x2', 'x3')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.7722,
+       "seconds": 1.9,
+       "selected": [
+        "multiply('x0', 'x1')",
+        "minimum('x5', 'x7')",
+        "add('x1', 'x6')",
+        "divide('x3', 'x5')"
+       ]
+      }
+     ]
+    },
+    "wide": {
+     "mean_test_auc": 0.6945,
+     "mean_seconds": 3.21,
+     "mean_selected": 1.67,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.7306,
+       "seconds": 3.75,
+       "selected": [
+        "multiply('w3', 'w17')",
+        "maximum('w3', 'w17')",
+        "log('w10')",
+        "subtract('w21', 'w12')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.6931,
+       "seconds": 3.6,
+       "selected": [
+        "multiply('w3', 'w17')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.6599,
+       "seconds": 2.29,
+       "selected": []
+      }
+     ]
+    },
+    "relational": {
+     "mean_test_auc": 0.7666,
+     "mean_seconds": 0.48,
+     "mean_selected": 3.33,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.6792,
+       "seconds": 0.46,
+       "selected": [
+        "group_median('user', 'amount')",
+        "sqrt('amount')",
+        "group_mean('user', 'amount')",
+        "frequency('user')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.7361,
+       "seconds": 0.39,
+       "selected": [
+        "group_rank('user', 'amount')",
+        "group_max('user', 'amount')",
+        "group_std('user', 'amount')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.8844,
+       "seconds": 0.58,
+       "selected": [
+        "group_median('user', 'amount')",
+        "group_max('user', 'amount')",
+        "group_mean('user', 'amount')"
+       ]
+      }
+     ]
+    },
+    "text": {
+     "mean_test_auc": 0.5557,
+     "mean_seconds": 0.13,
+     "mean_selected": 0.33,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.5477,
+       "seconds": 0.12,
+       "selected": []
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.5589,
+       "seconds": 0.15,
+       "selected": [
+        "sigmoid('v')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.5606,
+       "seconds": 0.12,
+       "selected": []
+      }
+     ]
+    }
+   }
+  },
+  "defaults": {
+   "kwargs": {},
+   "fixtures": {
+    "interaction": {
+     "mean_test_auc": 0.7622,
+     "mean_seconds": 1.75,
+     "mean_selected": 1.33,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.747,
+       "seconds": 1.82,
+       "selected": [
+        "multiply('x0', 'x1')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.7599,
+       "seconds": 1.64,
+       "selected": [
+        "multiply('x0', 'x1')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.7796,
+       "seconds": 1.79,
+       "selected": [
+        "multiply('x0', 'x1')",
+        "add('x3', 'x7')"
+       ]
+      }
+     ]
+    },
+    "wide": {
+     "mean_test_auc": 0.7045,
+     "mean_seconds": 5.3,
+     "mean_selected": 1.33,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.7282,
+       "seconds": 5.46,
+       "selected": [
+        "multiply('w3', 'w17')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.6931,
+       "seconds": 5.41,
+       "selected": [
+        "multiply('w3', 'w17')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.6922,
+       "seconds": 5.02,
+       "selected": [
+        "multiply('w3', 'w17')",
+        "divide('w17', 'w3')"
+       ]
+      }
+     ]
+    },
+    "relational": {
+     "mean_test_auc": 0.768,
+     "mean_seconds": 0.67,
+     "mean_selected": 1.67,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.6858,
+       "seconds": 0.68,
+       "selected": [
+        "maximum('amount', 'z')",
+        "group_median('user', 'amount')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.7322,
+       "seconds": 0.6,
+       "selected": [
+        "group_median('user', 'amount')",
+        "group_rank('user', 'amount')",
+        "group_mean('user', 'z')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.8861,
+       "seconds": 0.73,
+       "selected": []
+      }
+     ]
+    },
+    "text": {
+     "mean_test_auc": 0.8844,
+     "mean_seconds": 0.21,
+     "mean_selected": 1.67,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.8815,
+       "seconds": 0.14,
+       "selected": [
+        "text_length('note')",
+        "word_count('note')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.8905,
+       "seconds": 0.27,
+       "selected": [
+        "word_count('note')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.8811,
+       "seconds": 0.21,
+       "selected": [
+        "text_length('note')",
+        "word_count('note')"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  "shared_validation_no_z_test": {
+   "kwargs": {
+    "confirmation_size": 0,
+    "confirmation_z": 0
+   },
+   "fixtures": {
+    "interaction": {
+     "mean_test_auc": 0.7601,
+     "mean_seconds": 1.77,
+     "mean_selected": 4.33,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.7498,
+       "seconds": 1.64,
+       "selected": [
+        "multiply('x0', 'x1')",
+        "add('x2', 'x5')",
+        "divide('x6', 'x4')",
+        "divide('x1', 'x0')",
+        "add('x0', 'x1')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.754,
+       "seconds": 1.74,
+       "selected": [
+        "multiply('x0', 'x1')",
+        "add('x4', 'x6')",
+        "divide('x1', 'x0')",
+        "divide('x4', 'x3')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.7765,
+       "seconds": 1.92,
+       "selected": [
+        "multiply('x0', 'x1')",
+        "add('x1', 'x6')",
+        "subtract('x3', 'x2')",
+        "multiply('x4', 'x5')"
+       ]
+      }
+     ]
+    },
+    "wide": {
+     "mean_test_auc": 0.7041,
+     "mean_seconds": 5.31,
+     "mean_selected": 2.67,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.7267,
+       "seconds": 5.43,
+       "selected": [
+        "multiply('w3', 'w17')",
+        "subtract('w12', 'w21')",
+        "subtract('w21', 'w12')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.6976,
+       "seconds": 5.5,
+       "selected": [
+        "multiply('w3', 'w17')",
+        "subtract('w19', 'w16')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.688,
+       "seconds": 5.01,
+       "selected": [
+        "multiply('w3', 'w17')",
+        "divide('w17', 'w3')",
+        "subtract('w5', 'w15')"
+       ]
+      }
+     ]
+    },
+    "relational": {
+     "mean_test_auc": 0.7735,
+     "mean_seconds": 0.6,
+     "mean_selected": 2.67,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.6903,
+       "seconds": 0.71,
+       "selected": [
+        "residual('amount')",
+        "group_median('user', 'amount')",
+        "group_mean('user', 'amount')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.7414,
+       "seconds": 0.23,
+       "selected": []
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.8889,
+       "seconds": 0.86,
+       "selected": [
+        "residual('z')",
+        "group_rank('user', 'amount')",
+        "group_rank('user', 'z')",
+        "group_std('user', 'z')",
+        "group_max('user', 'z')"
+       ]
+      }
+     ]
+    },
+    "text": {
+     "mean_test_auc": 0.8844,
+     "mean_seconds": 0.2,
+     "mean_selected": 1.67,
+     "runs": [
+      {
+       "seed": 0,
+       "test_auc": 0.8815,
+       "seconds": 0.19,
+       "selected": [
+        "text_length('note')",
+        "word_count('note')"
+       ]
+      },
+      {
+       "seed": 1,
+       "test_auc": 0.8905,
+       "seconds": 0.22,
+       "selected": [
+        "word_count('note')"
+       ]
+      },
+      {
+       "seed": 2,
+       "test_auc": 0.8811,
+       "seconds": 0.18,
+       "selected": [
+        "text_length('note')",
+        "word_count('note')"
+       ]
+      }
+     ]
+    }
+   }
+  }
+ }
+}

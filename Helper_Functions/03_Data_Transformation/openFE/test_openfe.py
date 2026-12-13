@@ -14,13 +14,17 @@ if __package__:
     implementation = importlib.import_module(__package__ + ".openfe_transform")
     from .feature_boost import feature_boost, objective_loss, cross_fitted_margins, parameters
     from .openfe_transform import OpenFETransformer, OpenFEClassifier, OpenFERegressor, openfe_transform
-    from .operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves
+    from .operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves, ordinal_views
+    from .operators import text_columns
+    from .screening import bin_codes, gradients, newton_gain
 else:
     import feature_boost as boosting
     import openfe_transform as implementation
     from feature_boost import feature_boost, objective_loss, cross_fitted_margins, parameters
     from openfe_transform import OpenFETransformer, OpenFEClassifier, OpenFERegressor, openfe_transform
-    from operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves
+    from operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves, ordinal_views
+    from operators import text_columns
+    from screening import bin_codes, gradients, newton_gain
 
 
 class OperatorTests(unittest.TestCase):
@@ -63,6 +67,53 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(total, 1000)
         self.assertTrue(any(index > 7 for index in sample))
 
+    def test_ordinal_views_offer_numeric_and_categorical_operations(self):
+        frame = pd.DataFrame({"age_band": [1, 2, 1, 2], "amount": [10., 20., 30., 40.]})
+        age, amount = leaves(frame)
+        views = ordinal_views(frame, ["age_band"])
+        self.assertEqual(views[0].order, 0)
+        self.assertEqual(views[0].kind, "categorical")
+        self.assertNotEqual(views[0].name, age.name)
+        candidates = list(generate_candidates([age, amount] + views, 1, ("group_mean", "multiply")))
+        grouped = FeatureNode("group_mean", (views[0], amount))
+        self.assertIn(grouped, candidates)
+        self.assertIn(FeatureNode("multiply", (age, amount)), candidates)
+        result = FeatureEvaluator([grouped]).fit_transform(frame)
+        np.testing.assert_allclose(result[grouped.name], [20, 30, 20, 30])
+        self.assertEqual(ordinal_views(frame, ()), [])
+        self.assertEqual(len(ordinal_views(frame)), 2)
+        with self.assertRaises(ValueError):
+            ordinal_views(frame, ["missing"])
+
+    def test_deduplication_precedes_correction_fitting_across_batches(self):
+        frame = pd.DataFrame({"a": [1., 2., 3., 4.], "copy": [1., 2., 3., 4.]})
+        nodes = [FeatureNode("abs", (node,)) for node in leaves(frame)]
+        y = np.array([0., 1., 0., 1.])
+        args = (y, y, np.zeros(4), np.zeros(4), {}, 2, "regression", 0, None)
+        outcomes = []
+        for workers in (1, 2):
+            with patch.object(implementation, "feature_boost", return_value=(0.1, np.array([1.0]))) as fit:
+                outcomes.append(implementation._map_candidates(
+                    nodes, workers, frame, frame, *args, batch_size=1))
+            self.assertEqual(fit.call_count, 1)
+            self.assertEqual([item[0] for item in outcomes[-1]], ["ok", "duplicate"])
+        self.assertEqual(outcomes[0], outcomes[1])
+
+    def test_preparation_shares_operands_and_isolates_bad_trees(self):
+        import importlib
+        operators = importlib.import_module(FeatureEvaluator.__module__)
+        frame = pd.DataFrame({"group": ["a", "a", "b"], "value": [1., 3., 10.]})
+        group, value = leaves(frame)
+        nodes = [FeatureNode(op, (group, value)) for op in ("group_mean", "group_std", "group_max")]
+        with patch.object(operators, "_category", wraps=operators._category) as encode:
+            prepared = list(implementation._prepared_columns(nodes, frame, frame, batch_size=3))
+        self.assertEqual(encode.call_count, 2)  # One shared operand per input frame.
+        self.assertTrue(all(item[3] is None for item in prepared))
+        prepared = list(implementation._prepared_columns(
+            nodes[:1] + [FeatureNode("invalid", (value,))], frame, frame, batch_size=2))
+        self.assertIsNone(prepared[0][3])
+        self.assertIn("unknown operator", prepared[1][3])
+
     def test_residual_and_numeric_frequency(self):
         frame = pd.DataFrame({"x": [1.25, -0.75, 2.0, 2.0, np.nan]})
         (x,) = leaves(frame)
@@ -90,6 +141,100 @@ class OperatorTests(unittest.TestCase):
         expected = objective_loss(np.array([1., 3.]), base, "regression", 0) - objective_loss(
             np.array([1., 3.]), base + correction, "regression", 0)
         self.assertEqual(delta, expected)
+
+
+class LongTailAndTextTests(unittest.TestCase):
+    def test_long_tail_groups_are_pooled_and_shrunk(self):
+        train = pd.DataFrame({"g": ["a"] * 4 + ["b"] * 4 + ["r1", "r2"],
+                              "v": [1., 1., 1., 1., 5., 5., 5., 5., 100., 200.]})
+        group, value = leaves(train)
+        mean = FeatureNode("group_mean", (group, value))
+        rank = FeatureNode("group_rank", (group, value))
+        evaluator = FeatureEvaluator([mean, rank], min_group_size=3, smoothing=4.0)
+        evaluator.fit_transform(train)
+        test = pd.DataFrame({"g": ["a", "r1", "unseen", None], "v": [1., 150., 150., 1.]})
+        result = evaluator.transform(test)
+        overall = train.v.mean()
+        # n / (n + k) shrinkage toward the global mean for a common group.
+        self.assertAlmostEqual(result[mean.name].iloc[0], 0.5 * 1. + 0.5 * overall)
+        # Rare and unseen groups share the pooled long-tail statistic; missing keys stay NaN.
+        self.assertAlmostEqual(result[mean.name].iloc[1], 150.)
+        self.assertAlmostEqual(result[mean.name].iloc[2], 150.)
+        self.assertTrue(np.isnan(result[mean.name].iloc[3]))
+        np.testing.assert_allclose(result[rank.name].iloc[1:3], [0.5, 0.5])
+        # Group std of a one-row group is undefined and falls back to the prior.
+        std = FeatureNode("group_std", (group, value))
+        legacy = FeatureEvaluator([std]).fit_transform(train)
+        smoothed = FeatureEvaluator([std], min_group_size=1, smoothing=1.0).fit_transform(train)
+        self.assertTrue(legacy[std.name].iloc[-1:].isna().all())
+        self.assertTrue(np.isfinite(smoothed[std.name]).all())
+
+    def test_text_columns_get_text_operators_not_grouping(self):
+        rng = np.random.default_rng(0)
+        notes = [" ".join(["word"] * int(k)) + f" id{i}" for i, k in enumerate(rng.integers(3, 9, 40))]
+        X = pd.DataFrame({"note": notes, "city": ["x", "y"] * 20, "v": rng.normal(size=40)})
+        self.assertEqual(text_columns(X), ("note",))
+        self.assertEqual(text_columns(X, ()), ())
+        with self.assertRaises(ValueError):
+            text_columns(X, ("v",))
+        features = leaves(X, text_columns(X))
+        self.assertEqual([node.kind for node in features], ["text", "categorical", "numeric"])
+        candidates = list(generate_candidates(features, 1, ("text_length", "word_count", "group_mean",
+                                                            "frequency", "combine")))
+        formulas = {node.formula for node in candidates}
+        self.assertIn("text_length('note')", formulas)
+        self.assertIn("group_mean('city', 'v')", formulas)
+        self.assertFalse([f for f in formulas if "note" in f and not f.startswith(("text_", "word_"))])
+        node = FeatureNode("word_count", (features[0],))
+        counted = FeatureEvaluator([node]).fit_transform(X.assign(note=X.note.where(X.index != 0)))
+        self.assertTrue(np.isnan(counted[node.name].iloc[0]))
+        self.assertEqual(counted[node.name].iloc[1], len(notes[1].split()))
+
+
+class ScreeningTests(unittest.TestCase):
+    def test_newton_gain_rewards_signal_and_bins_are_inductive(self):
+        rng = np.random.default_rng(0)
+        x = pd.Series(rng.normal(size=2000))
+        y = (x + 0.3 * rng.logistic(size=2000) > 0).astype(int).to_numpy()
+        noise = pd.Series(rng.normal(size=2000))
+        base = np.zeros(2000)
+        g, h = gradients(y[:1000], base[:1000], "classification", 2)
+        signal = newton_gain(x[:1000], x[1000:], g, h, y[1000:], base[1000:], "classification", 2)
+        chance = newton_gain(noise[:1000], noise[1000:], g, h, y[1000:], base[1000:], "classification", 2)
+        self.assertGreater(signal, 0.2)
+        self.assertLess(chance, 0.01)
+        categories = pd.Series(["a"] * 6 + ["b"] * 2 + [None])
+        train_codes, valid_codes, size = bin_codes(categories, pd.Series(["b", "new", None, "a"]),
+                                                   min_bin_size=5)
+        self.assertEqual(size, 3)  # "a", the long tail ("b" and unseen), and missing
+        self.assertEqual(valid_codes.tolist(), [1, 1, 2, 0])
+        self.assertEqual(train_codes[-1], 2)
+
+    def test_multiclass_and_regression_gradients(self):
+        y = np.array([0, 1, 2, 1])
+        g, h = gradients(y, np.zeros((4, 3)), "classification", 3)
+        np.testing.assert_allclose(g.sum(axis=1), 0., atol=1e-12)
+        self.assertEqual(h.shape, (4, 3))
+        x = pd.Series([0., 1., 2., 1.])
+        self.assertGreater(newton_gain(x, x, g, h, y, np.zeros((4, 3)), "classification", 3,
+                                       min_bin_size=1, reg_lambda=0.1), 0)
+        target = np.array([1., 2., 3., 4.])
+        g, h = gradients(target, np.zeros(4), "regression", 0)
+        self.assertGreater(newton_gain(pd.Series(target), pd.Series(target), g, h, target, np.zeros(4),
+                                       "regression", 0, min_bin_size=1, reg_lambda=0.), 7.)
+
+    def test_screen_ranks_planted_interaction_in_wide_pool(self):
+        rng = np.random.default_rng(0)
+        X = pd.DataFrame(rng.normal(size=(1200, 12)), columns=[f"w{i}" for i in range(12)])
+        y = (X.w3 * X.w7 + 0.5 * rng.logistic(size=1200) > 0).astype(int).to_numpy()
+        nodes = list(generate_candidates(leaves(X), 1, ("multiply", "add", "subtract", "divide")))
+        margins = np.zeros(1200)
+        kept, report = implementation._newton_screen(
+            nodes, X.iloc[:800], X.iloc[800:], y[:800], y[800:], margins[:800], margins[800:],
+            "classification", 2, 10, 64, {"min_group_size": 5, "smoothing": 0.})
+        self.assertEqual(kept[0].formula, "multiply('w3', 'w7')")
+        self.assertEqual(report["pool"], len(nodes))
+        self.assertEqual(report["kept"], 10)
 
 
 @unittest.skipUnless(importlib.util.find_spec("lightgbm"), "install requirements-openfe.txt")
@@ -160,7 +305,7 @@ class OpenFETests(unittest.TestCase):
         self.assertEqual(model.feature_engineer_.evaluator_.nodes[0].column, "x")
 
     def test_constant_candidates_fallback_and_input_validation(self):
-        X = pd.DataFrame({"x": np.ones(60), "y": np.ones(60)})
+        X = pd.DataFrame({"x": np.ones(60), "y": np.ones(60), "group": ["a", "b"] * 30})
         y = pd.Series([0, 1] * 30, name="label")
         model = self.engineer().fit(X, y)
         self.assertEqual(model.selected_features_, [])
@@ -169,7 +314,9 @@ class OpenFETests(unittest.TestCase):
             self.engineer().transform(X)
         with self.assertRaises(ValueError):
             self.engineer().fit(X.assign(label=y), y)
-        for kwargs in ({"max_order": 0}, {"operators": ("unknown",)}, {"pruning_rounds": 0}):
+        for kwargs in ({"max_order": 0}, {"operators": ("unknown",)}, {"pruning_rounds": 0},
+                       {"screen_candidates": 0}, {"confirmation_size": 1.0}, {"group_smoothing": -1.},
+                       {"min_group_size": 0}, {"confirmation_z": float("nan")}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 OpenFETransformer(**kwargs).fit(X, y)
         Z_train, Z_test, fitted = openfe_transform(X, y, X.iloc[:2], operators=("multiply",),
@@ -177,6 +324,11 @@ class OpenFETests(unittest.TestCase):
         pd.testing.assert_frame_equal(Z_train, X)
         pd.testing.assert_frame_equal(Z_test, X.iloc[:2])
         self.assertEqual(fitted.get_feature_names_out().tolist(), X.columns.tolist())
+        # Identity fallback must not serialize unused original categories.
+        import importlib
+        operators = importlib.import_module(FeatureEvaluator.__module__)
+        with patch.object(operators, "_category", side_effect=AssertionError("unnecessary category encoding")):
+            pd.testing.assert_frame_equal(fitted.transform(X), X)
 
     def test_cross_fitted_margins(self):
         X = pd.DataFrame({"x": np.arange(60, dtype=float)})
@@ -199,6 +351,11 @@ class OpenFETests(unittest.TestCase):
         train, valid = cross_fitted_margins(X, X.x.to_numpy(), X.iloc[:3], parameters("regression", 0, 0, 1),
                                             3, "regression", 4, 0)
         self.assertEqual((train.shape, valid.shape), ((60,), (3,)))
+        with patch.object(boosting, "train_model", wraps=boosting.train_model) as fit:
+            train, valid = cross_fitted_margins(X.iloc[:3], X.x.to_numpy()[:3], X.iloc[:1],
+                parameters("regression", 0, 0, 1), 3, "regression", 5, 0)
+        self.assertEqual(fit.call_count, 3)  # Cap requested folds to available rows.
+        self.assertEqual((train.shape, valid.shape), ((3,), (1,)))
 
     def test_featureboost_early_stopping_scores_noise_near_zero(self):
         rng = np.random.default_rng(0)
@@ -218,7 +375,8 @@ class OpenFETests(unittest.TestCase):
         X = pd.DataFrame({"a": rng.normal(size=300), "b": rng.normal(size=300),
                           "g": rng.choice(["u", "v", "w"], 300)})
         y = pd.Series((X.a * X.b + (X.g == "u") > 0).astype(int), name="label")
-        fits = [OpenFETransformer(n_jobs=n, n_features=3, max_candidates=40, pruning_rounds=2,
+        fits = [OpenFETransformer(n_jobs=n, candidate_batch_size=1 if n == 2 else 32,
+                                  n_features=3, max_candidates=40, pruning_rounds=2,
                                   baseline_rounds=10, feature_boost_rounds=10).fit(X, y)
                 for n in (1, 2)]
         scores = [[item["loss_reduction"] for stage in f.history_[0]["pruning"] for item in stage["scores"]]
@@ -237,6 +395,54 @@ class OpenFETests(unittest.TestCase):
         model = OpenFETransformer(n_features=5, max_candidates=200, n_jobs=2).fit(X, y)
         self.assertEqual(model.feature_definitions_[0]["formula"], "multiply('x0', 'x1')")
         self.assertLess(model.best_loss_, model.baseline_loss_)
+
+
+    def test_selection_and_confirmation_rows_are_disjoint(self):
+        rng = np.random.default_rng(0)
+        X = pd.DataFrame({"a": rng.normal(size=400), "b": rng.normal(size=400)})
+        y = pd.Series((X.a * X.b > 0).astype(int), name="label")
+        with patch.object(implementation, "feature_boost", wraps=implementation.feature_boost) as boost:
+            model = self.engineer().set_params(baseline_params=None, max_candidates=50).fit(X, y)
+        self.assertEqual(model.validation_split_, {"selection_rows": 50, "confirmation_rows": 50,
+                                                   "disjoint": True})
+        # Every FeatureBoost call (halving and joint attribution) sees selection rows only.
+        self.assertTrue(all(len(call.args[1]) <= 50 for call in boost.call_args_list))
+        self.assertEqual(model.selected_features_[0].formula, "multiply('a', 'b')")
+        confirmation = model.history_[0]["confirmation"][0]
+        self.assertGreater(confirmation["z"], 1.)
+        shared = self.engineer().set_params(confirmation_size=0.).fit(self.X, self.y)
+        self.assertEqual(shared.validation_split_["selection_rows"], 50)
+        self.assertFalse(shared.validation_split_["disjoint"])
+
+    def test_screening_and_adaptive_halving_rounds(self):
+        model = OpenFETransformer(features_per_order=5)
+        self.assertEqual(model._pruning_rounds(200, 10000, 10000, 2), 4)  # 200 -> ~12 candidates
+        self.assertEqual(model._pruning_rounds(200, 10000, 250, 2), 2)   # capped by selection rows
+        self.assertEqual(model._pruning_rounds(5, 10000, 10000, 2), 1)
+        self.assertEqual(OpenFETransformer(pruning_rounds=3)._pruning_rounds(5, 10, 10, 2), 3)
+        fitted = self.engineer().set_params(operators=("multiply", "add", "subtract"),
+                                            screen_candidates=2, pruning_rounds=None).fit(self.X, self.y)
+        screening = fitted.history_[0]["screening"]
+        self.assertEqual((screening["pool"], screening["kept"]), (4, 2))
+        self.assertEqual(fitted.history_[0]["pruning"][0]["evaluated"], 2)
+        # On +/-1 inputs a*b, a+b and a-b all separate the classes perfectly.
+        self.assertEqual(len(fitted.selected_features_), 1)
+
+    def test_classifier_uses_text_derived_features(self):
+        rng = np.random.default_rng(0)
+        k = rng.integers(2, 25, 600)
+        X = pd.DataFrame({"note": [" ".join(["tok"] * int(c)) + f" #{i}" for i, c in enumerate(k)],
+                          "v": rng.normal(size=600)})
+        y = pd.Series((k > 13).astype(int), name="label")
+        model = OpenFEClassifier(OpenFETransformer(n_features=2, baseline_rounds=20,
+                                                   feature_boost_rounds=20), n_estimators=30).fit(X, y)
+        engineer = model.feature_engineer_
+        self.assertEqual(engineer.text_features_, ("note",))
+        self.assertTrue({d["formula"] for d in engineer.feature_definitions_} &
+                        {"text_length('note')", "word_count('note')"})
+        self.assertNotIn("note", model.encoder_.columns_)
+        self.assertGreater((model.predict(X) == y).mean(), 0.9)
+        self.assertIn("note", engineer.transform(X).columns)  # keep_original returns raw text
 
 
 if __name__ == "__main__":
