@@ -1,0 +1,478 @@
+"""Knowledge-guided feature engineering inspired by KnowFeat (2026).
+
+https://arxiv.org/abs/2609.03529. Independent implementation; provenance links
+are recorded claims, not proof of domain validity or regulatory compliance.
+"""
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+import hashlib
+import json
+
+import numpy as np
+import pandas as pd
+from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.model_selection import StratifiedShuffleSplit
+from sklearn.preprocessing import LabelEncoder
+from sklearn.utils.validation import check_is_fitted
+
+if __package__:
+    from .knowledge import DEFAULT_DIMENSIONS, KNOWLEDGE_TYPES, KnowledgeAsset, dimension_budgets, knowledge_assets
+    from .program_runner import run_program, run_feature_programs, validate_program
+    from .verification import (calibrate_thresholds, default_estimator, feature_importance,
+                               fit_evaluator, statistical_check, TabularEncoder)
+else:
+    from knowledge import DEFAULT_DIMENSIONS, KNOWLEDGE_TYPES, KnowledgeAsset, dimension_budgets, knowledge_assets
+    from program_runner import run_program, run_feature_programs, validate_program
+    from verification import (calibrate_thresholds, default_estimator, feature_importance,
+                              fit_evaluator, statistical_check, TabularEncoder)
+
+
+def _frame(X):
+    if not isinstance(X, pd.DataFrame) or X.empty or not X.columns.is_unique:
+        raise ValueError("predictors must be a nonempty DataFrame with unique columns")
+    if not all(isinstance(c, str) for c in X):
+        raise ValueError("predictor column names must be strings")
+
+
+def _response(text):
+    if not isinstance(text, str):
+        raise ValueError("LLM callback must return text")
+    text = text.strip()
+    if text.startswith("```json") and text.endswith("```"):
+        text = text[7:-3].strip()
+    result = json.loads(text)
+    if not isinstance(result, dict):
+        raise ValueError("return a JSON tool call object")
+    return result
+
+
+def _fingerprint(code):
+    tree = validate_program(code)
+    function = tree.body[0]
+    if (function.body and isinstance(function.body[0], ast.Expr)
+            and isinstance(function.body[0].value, ast.Constant)
+            and isinstance(function.body[0].value.value, str)):
+        function.body.pop(0)
+    return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+
+
+def _explore(X, columns, sample_rows):
+    if not isinstance(columns, list) or not columns or not set(columns).issubset(X.columns):
+        raise ValueError("explore_data columns must be a nonempty list of predictor names")
+    frame = X.loc[:, columns]
+    description = frame.describe(include="all").astype(object).where(lambda df: pd.notna(df), None).to_dict()
+    return {"rows": len(frame), "statistics": description,
+            "missing_rate": frame.isna().mean().to_dict(),
+            "samples": json.loads(frame.head(sample_rows).to_json(orient="records", date_format="iso"))}
+
+
+@dataclass
+class FeatureArtifact:
+    name: str
+    code: str
+    input_columns: tuple
+    dimension: str
+    statistics: dict
+    provenance: dict
+
+    def transform(self, X, timeout=30.):
+        return run_program(self.code, [(X.loc[:, list(self.input_columns)], None)], timeout,
+                           fitted_statistics=self.statistics)[0][0].rename(self.name)
+
+
+@dataclass
+class _Candidate:
+    artifact: FeatureArtifact
+    full: object
+    folds: list
+    last_against: tuple = field(default_factory=tuple)
+
+
+class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
+    """Knowledge-backed binary feature engineering with sequential verification.
+
+    llm(prompt) returns JSON calls to explore_data, register_feature, or finish.
+    Registration immediately triggers L1/L2/L3 verification. X/y supplied to fit
+    are development data only; keep an independent frozen test set outside fit.
+    Default evaluation uses XGBoost and native TreeSHAP; a custom sklearn binary
+    classifier can be supplied, with explicitly labeled importance fallback.
+    """
+    def __init__(self, llm, *, knowledge=None, knowledge_types=None,
+                 dimensions=DEFAULT_DIMENSIONS, rounds=5, budget_per_dimension=3,
+                 min_budget=1, patience=2, max_features=20, max_agent_steps=6,
+                 max_repairs=2, n_noise=100, noise_quantile=0.95,
+                 max_missing_rate=0.3, max_correlation=0.7,
+                 seeds=(42, 123, 456, 789, 2024), validation_size=0.2,
+                 scoring="roc_auc", positive_label=None, min_precision=0.9, decision_threshold=0.5,
+                 min_improvement=0.0, estimator=None, sample_rows=0,
+                 failure_memory=10, cross_examples=5, shap_rows=256,
+                 timeout=30., random_state=42):
+        self.llm = llm
+        self.knowledge = knowledge
+        self.knowledge_types = knowledge_types
+        self.dimensions = dimensions
+        self.rounds = rounds
+        self.budget_per_dimension = budget_per_dimension
+        self.min_budget = min_budget
+        self.patience = patience
+        self.max_features = max_features
+        self.max_agent_steps = max_agent_steps
+        self.max_repairs = max_repairs
+        self.n_noise = n_noise
+        self.noise_quantile = noise_quantile
+        self.max_missing_rate = max_missing_rate
+        self.max_correlation = max_correlation
+        self.seeds = seeds
+        self.validation_size = validation_size
+        self.scoring = scoring
+        self.positive_label = positive_label
+        self.min_precision = min_precision
+        self.decision_threshold = decision_threshold
+        self.min_improvement = min_improvement
+        self.estimator = estimator
+        self.sample_rows = sample_rows
+        self.failure_memory = failure_memory
+        self.cross_examples = cross_examples
+        self.shap_rows = shap_rows
+        self.timeout = timeout
+        self.random_state = random_state
+
+    def fit(self, X, y, *, task_description):
+        _frame(X)
+        target = np.asarray(y)
+        if target.ndim != 1 or len(target) != len(X) or pd.isna(target).any():
+            raise ValueError("target must be one-dimensional, nonmissing, and match X")
+        if isinstance(y, pd.Series):
+            if not y.index.equals(X.index): raise ValueError("target index must match X")
+            if y.name in X.columns: raise ValueError("remove the named target from predictors")
+        if not callable(self.llm): raise TypeError("llm must be callable")
+        if not isinstance(task_description, str) or not task_description.strip():
+            raise ValueError("provide a nonempty task_description")
+        for name in ("rounds", "budget_per_dimension", "min_budget", "patience", "max_features",
+                     "max_agent_steps", "n_noise", "failure_memory", "cross_examples", "shap_rows"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in ("max_repairs", "sample_rows"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be nonnegative")
+        for name in ("noise_quantile", "max_missing_rate", "max_correlation", "min_precision", "decision_threshold"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not np.isfinite(value) or not 0 < value <= 1:
+                raise ValueError(f"{name} must be in (0, 1]")
+        if not np.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
+        if not np.isfinite(self.min_improvement) or self.min_improvement < 0:
+            raise ValueError("min_improvement must be nonnegative and finite")
+        if self.scoring not in {"roc_auc", "recall"}:
+            raise ValueError("scoring must be roc_auc or recall")
+        if isinstance(self.dimensions, str):
+            raise ValueError("dimensions must be a sequence, not text")
+        dimensions = tuple(self.dimensions)
+        if (not dimensions or len(set(dimensions)) != len(dimensions)
+                or not all(isinstance(d, str) and d for d in dimensions)):
+            raise ValueError("dimensions must be unique nonempty names")
+        seeds = tuple(self.seeds)
+        if not seeds or len(set(seeds)) != len(seeds) or not all(type(seed) is int for seed in seeds):
+            raise ValueError("seeds must be distinct integers")
+        if self.budget_per_dimension < self.min_budget:
+            raise ValueError("budget_per_dimension must cover min_budget")
+        encoder = LabelEncoder().fit(target)
+        if len(encoder.classes_) != 2:
+            raise ValueError("KnowFeat IV/KS and evaluator require binary classification")
+        class_labels = encoder.classes_.copy()
+        if self.positive_label is not None:
+            if self.positive_label not in class_labels:
+                raise ValueError("positive_label must occur in training targets")
+            positive = self.positive_label
+            class_labels = np.asarray([label for label in class_labels if label != positive] + [positive],
+                                      dtype=class_labels.dtype)
+        labels = (target == class_labels[1]).astype(int)
+        assets = knowledge_assets(X, self.knowledge, self.knowledge_types, dimensions)
+        if not assets:
+            raise ValueError("knowledge filtering left no assets to ground features")
+        splits = [next(StratifiedShuffleSplit(n_splits=1, test_size=self.validation_size,
+                                             random_state=seed).split(X, labels)) for seed in seeds]
+        rng = np.random.default_rng(self.random_state)
+        thresholds = calibrate_thresholds(labels, self.n_noise, self.noise_quantile, rng)
+        estimator = default_estimator() if self.estimator is None else self.estimator
+        accepted, pool, history, failures, seen = [], [], [], [], set()
+        self.history_, self.failure_memory_, self.provenance_ = history, failures, []
+        self.thresholds_ = thresholds
+
+        def feature_frame(candidates, fold=None, side=0):
+            rows = np.arange(len(X)) if fold is None else splits[fold][side]
+            result = X.iloc[rows].copy(deep=True)
+            for candidate in candidates:
+                values = candidate.full if fold is None else candidate.folds[fold][side]
+                result[candidate.artifact.name] = np.asarray(values)
+            return result
+
+        def evaluate(candidates):
+            results, models = [], []
+            for fold, ((train_rows, valid_rows), seed) in enumerate(zip(splits, seeds)):
+                train, valid = feature_frame(candidates, fold, 0), feature_frame(candidates, fold, 1)
+                metrics, model, fitted_encoder = fit_evaluator(train, labels[train_rows], valid,
+                    labels[valid_rows], estimator, seed, self.decision_threshold)
+                results.append(metrics)
+                models.append((model, fitted_encoder, valid))
+            means = {key: float(np.mean([r[key] for r in results])) for key in results[0]}
+            return {"metrics": means, "per_seed": results, "models": models}
+
+        baseline = current = evaluate(accepted)
+
+        def improves(evaluation):
+            return (evaluation["metrics"][self.scoring] > current["metrics"][self.scoring] + self.min_improvement
+                    and (self.scoring != "recall" or evaluation["metrics"]["precision"] >= self.min_precision))
+
+        def remember(card, reason):
+            failures.append({"name": card.get("name"), "dimension": card.get("dimension"),
+                             "reason": reason, "code": card.get("code")})
+
+        def model_check(candidate):
+            candidate.last_against = tuple(c.artifact.name for c in accepted)
+            evaluation = evaluate(accepted + [candidate])
+            passed = improves(evaluation)
+            report = {"passed": passed, "against": candidate.last_against,
+                "before": dict(current["metrics"]), "after": evaluation["metrics"],
+                "per_seed": evaluation["per_seed"], "seeds": seeds,
+                "delta": evaluation["metrics"][self.scoring] - current["metrics"][self.scoring]}
+            candidate.artifact.provenance["verification"]["L3"].append(report)
+            return passed, evaluation
+
+        def register(arguments, dimension, available, round_index):
+            if not isinstance(arguments, dict): raise ValueError("register_feature arguments must be an object")
+            for key in ("name", "code", "explanation", "design_rationale"):
+                if not isinstance(arguments.get(key), str) or not arguments[key].strip():
+                    raise ValueError(f"feature requires a nonempty {key}")
+            for key in ("knowledge_ids", "computation_steps", "input_columns"):
+                value = arguments.get(key)
+                if not isinstance(value, list) or not value or not all(isinstance(v, str) and v for v in value):
+                    raise ValueError(f"feature requires a nonempty {key} list")
+            name, code = arguments["name"], arguments["code"]
+            if name in X.columns or any(c.artifact.name == name for c in accepted + pool):
+                raise ValueError("feature name collides with an existing column or candidate")
+            if not set(arguments["knowledge_ids"]).issubset(available):
+                raise ValueError("feature cites unknown or uninjected knowledge IDs")
+            inputs = tuple(arguments["input_columns"])
+            if len(set(inputs)) != len(inputs) or not set(inputs).issubset(X.columns):
+                raise ValueError("input_columns must be unique raw predictor names")
+            fingerprint = _fingerprint(code)
+            if fingerprint in seen: raise ValueError("this program has already been evaluated")
+            jobs = [(X.iloc[tr].loc[:, list(inputs)], X.iloc[va].loc[:, list(inputs)]) for tr, va in splits]
+            jobs.append((X.loc[:, list(inputs)], None))
+            results = run_program(code, jobs, self.timeout)
+            seen.add(fingerprint)
+            card = {"name": name, "dimension": dimension, "round": round_index,
+                "code": code, "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                "explanation": arguments["explanation"], "design_rationale": arguments["design_rationale"],
+                "computation_steps": list(arguments["computation_steps"]), "input_columns": inputs,
+                "knowledge_ids": list(arguments["knowledge_ids"]),
+                "knowledge_assets": [available[key].snapshot() for key in arguments["knowledge_ids"]],
+                "verification": {"L1": {"passed": True, "independent_frames": 2 * len(splits) + 1}, "L3": []},
+                "accepted": False,
+                "calibration": {"n_noise": self.n_noise, "quantile": self.noise_quantile,
+                                "random_state": self.random_state},
+                "evaluation_protocol": {"seeds": seeds, "validation_size": self.validation_size,
+                    "metric": self.scoring, "positive_label": str(class_labels[1]),
+                    "precision_requirement": self.min_precision if self.scoring == "recall" else None,
+                    "decision_threshold": self.decision_threshold}}
+            artifact = FeatureArtifact(name, code, inputs, dimension, results[-1][2], card)
+            candidate = _Candidate(artifact, results[-1][0], [(r[0], r[1]) for r in results[:-1]])
+            card["verification"]["L2"] = statistical_check(candidate.full, labels,
+                [c.full for c in accepted], thresholds, self.max_missing_rate, self.max_correlation)
+            self.provenance_.append(card)
+            return candidate
+
+        budgets = {dimension: self.budget_per_dimension for dimension in dimensions}
+        budget_history, cross_context, idle = [], [], 0
+        for round_index in range(self.rounds):
+            before_count = len(accepted)
+            for dimension, budget in budgets.items():
+                available = {key: asset for key, asset in assets.items()
+                             if not asset.dimensions or dimension in asset.dimensions}
+                if not available: continue
+                finished_dimension = False
+                for slot in range(budget):
+                    if len(accepted) >= self.max_features: break
+                    transcript, repairs = [], 0
+                    for step in range(self.max_agent_steps):
+                        prompt = {"method": "KnowFeat", "round": round_index, "dimension": dimension,
+                            "slot": slot, "task_description": task_description,
+                            "classes": [str(label) for label in class_labels], "positive_label": str(class_labels[1]),
+                            "knowledge": [asset.snapshot() for asset in available.values()],
+                            "columns": list(X.columns), "current_metrics": current["metrics"],
+                            "statistical_thresholds": thresholds, "transcript": transcript,
+                            "recent_failures": [f for f in failures if f["dimension"] == dimension][-self.failure_memory:],
+                            "cross_dimension_examples": cross_context,
+                            "tools": {"explore_data": {"columns": ["raw_column"]},
+                                "register_feature": {"name": "new_feature", "code": "def generate_feature(df):\n    return df['a'] * df['b']",
+                                "knowledge_ids": ["schema:a"], "explanation": "Feature meaning",
+                                "design_rationale": "Brief justification tied to the cited assets",
+                                "computation_steps": ["Multiply the two signed signals"], "input_columns": ["a", "b"]},
+                                "finish": {}},
+                            "instructions": "Return one JSON object with tool and arguments. Explore development "
+                                "predictors as needed, then register exactly one feature. Registration immediately "
+                                "triggers sequential L1/L2/L3 verification; batch proposals are forbidden. Cite only "
+                                "injected knowledge IDs and give a concise design rationale, not private reasoning. "
+                                "Code must define one unannotated generate_feature(df), returning one numeric pandas "
+                                "Series with unchanged row index. df exposes only declared raw input_columns; never "
+                                "use targets or row IDs as predictors. pd, np and fe are preloaded. Use row-wise "
+                                "pandas/NumPy expressions or training-fitted fe.frequency(series,key='unique') / "
+                                "fe.group_stat(groups,values,key='unique',statistic='mean') helpers. No imports, "
+                                "I/O, private attributes, nested functions, lambdas, or arbitrary calls. Use a finish "
+                                "tool call if no grounded new feature can be proposed. Repair L1 errors using feedback."}
+                        text = self.llm(json.dumps(prompt, default=str))
+                        arguments = {}
+                        try:
+                            action = _response(text)
+                            tool, arguments = action.get("tool"), action.get("arguments", {})
+                            if tool == "finish":
+                                finished_dimension = True
+                                break
+                            if tool == "explore_data":
+                                result = _explore(X, arguments.get("columns"), self.sample_rows)
+                                transcript.append({"tool": tool, "result": result})
+                                continue
+                            if tool != "register_feature": raise ValueError("unknown tool")
+                            candidate = register(arguments, dimension, available, round_index)
+                        except Exception as exc:
+                            report = {"round": round_index, "dimension": dimension, "stage": "L1_or_registration",
+                                      "error": f"{type(exc).__name__}: {exc}", "response": text}
+                            history.append(report)
+                            transcript.append({"tool": "verification", "result": report})
+                            repairs += 1
+                            if repairs > self.max_repairs:
+                                failed = arguments if isinstance(arguments, dict) else {}
+                                remember({"name": failed.get("name"), "dimension": dimension,
+                                          "code": failed.get("code")}, report["error"])
+                                break
+                            continue
+                        card = candidate.artifact.provenance
+                        if not card["verification"]["L2"]["passed"]:
+                            remember(card, card["verification"]["L2"]["reasons"])
+                            history.append({"round": round_index, "dimension": dimension, "name": card["name"],
+                                            "stage": "L2", "passed": False, "quality": card["verification"]["L2"]})
+                            break
+                        passed, evaluation = model_check(candidate)
+                        if passed:
+                            accepted.append(candidate)
+                            current = evaluation
+                            card["accepted"] = True
+                        else:
+                            pool.append(candidate)
+                            remember(card, "L3 did not improve the current feature set")
+                        history.append({"round": round_index, "dimension": dimension, "name": card["name"],
+                                        "stage": "L3", "passed": passed, "metrics": evaluation["metrics"]})
+                        break
+                    if finished_dimension:
+                        break
+            # Revisit L2-passed failures only after the accepted context changes.
+            for candidate in sorted(list(pool), key=lambda c: -(c.artifact.provenance["verification"]["L2"]["iv"] +
+                                                                 c.artifact.provenance["verification"]["L2"]["ks"])):
+                if len(accepted) >= self.max_features: break
+                if candidate.last_against == tuple(c.artifact.name for c in accepted): continue
+                l2 = statistical_check(candidate.full, labels, [c.full for c in accepted],
+                    thresholds, self.max_missing_rate, self.max_correlation)
+                if not l2["passed"]: continue
+                passed, evaluation = model_check(candidate)
+                if passed:
+                    accepted.append(candidate)
+                    pool.remove(candidate)
+                    current = evaluation
+                    candidate.artifact.provenance.update(accepted=True, accepted_via="forward_selection")
+                history.append({"round": round_index, "name": candidate.artifact.name,
+                                "stage": "forward_selection", "passed": passed})
+            importance, methods = {c.artifact.name: 0. for c in accepted}, []
+            if accepted:
+                for model, fitted_encoder, validation_frame in current["models"]:
+                    values, method = feature_importance(model, fitted_encoder, validation_frame.iloc[:self.shap_rows])
+                    methods.append(method)
+                    for name in importance:
+                        importance[name] += float(values[fitted_encoder.numeric_.index(name)]) / len(seeds)
+            dimension_scores = {}
+            for dimension in dimensions:
+                scores = [importance[c.artifact.name] for c in accepted if c.artifact.dimension == dimension]
+                dimension_scores[dimension] = float(np.mean(scores)) if scores else 0.
+            next_budgets = dimension_budgets(dimension_scores,
+                len(dimensions) * self.budget_per_dimension, self.min_budget)
+            budget_history.append({"round": round_index, "used": dict(budgets), "next": next_budgets,
+                                   "dimension_importance": dimension_scores, "importance_methods": sorted(set(methods))})
+            cross_context = [{"name": c.artifact.name, "dimension": c.artifact.dimension,
+                              "explanation": c.artifact.provenance["explanation"], "code": c.artifact.code}
+                             for c in sorted(accepted, key=lambda c: -importance[c.artifact.name])[:self.cross_examples]]
+            budgets = next_budgets
+            idle = idle + 1 if len(accepted) == before_count else 0
+            if idle >= self.patience or len(accepted) >= self.max_features: break
+        # Final fit uses all supplied development rows. Frozen test data is never
+        # supplied to this method and only reaches transform/predict afterwards.
+        full = feature_frame(accepted)
+        final_encoder = TabularEncoder()
+        encoded = final_encoder.fit_transform(full)
+        from sklearn.base import clone
+        model = clone(estimator)
+        if "random_state" in model.get_params(): model.set_params(random_state=seeds[0])
+        model.fit(encoded, labels)
+        self.model_, self.encoder_ = model, final_encoder
+        self.features_ = [c.artifact for c in accepted]
+        self.classes_ = class_labels
+        self.feature_names_in_ = np.asarray(X.columns, dtype=object)
+        self.n_features_in_ = X.shape[1]
+        self.baseline_metrics_, self.best_metrics_ = baseline["metrics"], current["metrics"]
+        self.budget_history_ = budget_history
+        self.knowledge_ = assets
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self, "features_")
+        _frame(X)
+        if set(X.columns) != set(self.feature_names_in_):
+            raise ValueError("predictor columns must match training")
+        result = X.loc[:, list(self.feature_names_in_)].copy(deep=True)
+        outputs = run_feature_programs(
+            [(feature.code, feature.input_columns, feature.statistics) for feature in self.features_], X, self.timeout)
+        for feature, values in zip(self.features_, outputs):
+            result[feature.name] = np.asarray(values)
+        return result
+
+    def predict_proba(self, X):
+        design = self.transform(X)
+        return self.model_.predict_proba(self.encoder_.transform(design))
+
+    def predict(self, X):
+        probabilities = self.predict_proba(X)
+        return self.classes_[np.argmax(probabilities, axis=1)]
+
+    def get_feature_names_out(self, input_features=None):
+        check_is_fitted(self, "features_")
+        if input_features is not None and list(input_features) != list(self.feature_names_in_):
+            raise ValueError("input_features must match training columns")
+        return np.asarray(list(self.feature_names_in_) + [feature.name for feature in self.features_], dtype=object)
+
+    def export_provenance(self, path):
+        check_is_fitted(self, "features_")
+        from pathlib import Path
+        Path(path).write_text(json.dumps(self.provenance_, indent=2, default=str) + "\n")
+
+
+def knowfeat_transform(X_train, y_train, X_test=None, *, llm, task_description, **kwargs):
+    model = KnowFeatClassifier(llm, **kwargs).fit(X_train, y_train, task_description=task_description)
+    return model.transform(X_train), None if X_test is None else model.transform(X_test), model
+
+
+def make_openai_llm(model, *, client=None):
+    if not isinstance(model, str) or not model.strip(): raise ValueError("provide a model name")
+    if client is None:
+        try:
+            from openai import OpenAI
+        except ImportError as exc:
+            raise ImportError("Install the optional SDK: pip install openai") from exc
+        client = OpenAI(timeout=60., max_retries=2)
+    def generate(prompt):
+        response = client.responses.create(model=model, input=prompt,
+            instructions="You are a knowledge-grounded feature engineering agent. Return one requested JSON tool call only.",
+            text={"format": {"type": "json_object"}})
+        if not response.output_text: raise ValueError("provider returned no text")
+        return response.output_text
+    return generate
