@@ -25,7 +25,7 @@ class FeatureNode:
 
     @property
     def order(self):
-        return 0 if self.operator == "column" else 1 + max(node.order for node in self.inputs)
+        return 0 if self.operator in {"column", "ordinal"} else 1 + max(node.order for node in self.inputs)
 
     @property
     def formula(self):
@@ -43,6 +43,25 @@ class FeatureNode:
 def leaves(X):
     return [FeatureNode("column", column=c,
             kind="numeric" if pd.api.types.is_numeric_dtype(X[c]) else "categorical") for c in X]
+
+
+def ordinal_views(X, columns=None):
+    """Treat numeric ordinal inputs as both numerical and categorical (paper D.2).
+
+    None infers numeric columns with fewer than 100 distinct training values.
+    An explicit sequence overrides inference; an empty sequence disables it.
+    Views are search metadata, not extra baseline/output columns.
+    """
+    numeric = {node.column: node for node in leaves(X) if node.kind == "numeric"}
+    if columns is None:
+        columns = [c for c in X if c in numeric and X[c].nunique(dropna=True) < 100]
+    else:
+        if isinstance(columns, str):
+            raise ValueError("ordinal_features must be a sequence of numeric column names, not text")
+        columns = tuple(columns)
+        if len(set(columns)) != len(columns) or not set(columns).issubset(numeric):
+            raise ValueError("ordinal_features must contain unique numeric training column names")
+    return [FeatureNode("ordinal", (numeric[c],), kind="categorical") for c in columns]
 
 
 def generate_candidates(features, order, operators):
@@ -145,7 +164,8 @@ class FeatureEvaluator:
                 args = [evaluate(child) for child in node.inputs]
                 a = args[0]
                 with np.errstate(all="ignore"):
-                    if op == "abs": values = a.abs()
+                    if op == "ordinal": values = _category(a)
+                    elif op == "abs": values = a.abs()
                     elif op == "log": values = np.log(a.where(a > 0))
                     elif op == "sqrt": values = np.sqrt(a.where(a >= 0))
                     elif op == "square": values = a * a

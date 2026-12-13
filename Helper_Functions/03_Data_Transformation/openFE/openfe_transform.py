@@ -20,13 +20,13 @@ from sklearn.utils.validation import check_is_fitted
 
 if __package__:
     from .operators import (ALL_OPERATORS, FeatureEvaluator, FeatureNode, bounded_candidates,
-                            generate_candidates, leaves)
+                            generate_candidates, leaves, ordinal_views)
     from .feature_boost import (MatrixEncoder, feature_boost, objective_loss, cross_fitted_margins,
         parameters,
                                 raw_predict, train_model)
 else:
     from operators import (ALL_OPERATORS, FeatureEvaluator, FeatureNode, bounded_candidates,
-                           generate_candidates, leaves)
+                           generate_candidates, leaves, ordinal_views)
     from feature_boost import (MatrixEncoder, feature_boost, objective_loss, cross_fitted_margins,
         parameters,
                                raw_predict, train_model)
@@ -67,40 +67,73 @@ def _deduplication_key(train, valid):
     return hashlib.sha256(hashed).digest()
 
 
-def _candidate_scores(nodes, train, valid, y_train, y_valid, margins_train, margins_valid,
-                      params, rounds, task, n_classes, early_stopping_rounds):
-    """FeatureBoost each candidate alone. Returns (status, fingerprint, value) per node."""
-    results = []
-    for node in nodes:
+def _score_prepared(index, key, train, valid, args):
+    try:
+        delta, _ = feature_boost(train, valid, *args)
+        return index, ("ok", key, delta)
+    except (ValueError, TypeError, ArithmeticError) as exc:
+        return index, ("error", None, f"{type(exc).__name__}: {exc}")
+
+
+def _prepared_columns(nodes, train, valid, batch_size):
+    """Share DAG operands within bounded batches; isolate any invalid trees."""
+    for start in range(0, len(nodes), batch_size):
+        batch = nodes[start:start + batch_size]
         try:
-            evaluator = FeatureEvaluator([node])
-            column_train = evaluator.fit_transform(train)
-            column_valid = evaluator.transform(valid)
-            if column_train.iloc[:, 0].nunique(dropna=False) <= 1:
-                results.append(("constant", None, None))
-                continue
-            key = _deduplication_key(column_train.iloc[:, 0], column_valid.iloc[:, 0])
-            delta, _ = feature_boost(column_train, column_valid, y_train, y_valid,
-                                     margins_train, margins_valid, params, rounds, task, n_classes,
-                                     early_stopping_rounds)
-            results.append(("ok", key, delta))
-        except (ValueError, TypeError, ArithmeticError) as exc:
-            results.append(("error", None, f"{type(exc).__name__}: {exc}"))
-    return results
+            evaluator = FeatureEvaluator(batch)
+            fitted = evaluator.fit_transform(train)
+            transformed = evaluator.transform(valid)
+        except (ValueError, TypeError, ArithmeticError):
+            # A bad tree must not discard other candidates in its batch.
+            for index, node in enumerate(batch, start):
+                try:
+                    evaluator = FeatureEvaluator([node])
+                    fitted_one = evaluator.fit_transform(train)
+                    transformed_one = evaluator.transform(valid)
+                    yield index, fitted_one, transformed_one, None
+                except (ValueError, TypeError, ArithmeticError) as exc:
+                    yield index, None, None, f"{type(exc).__name__}: {exc}"
+        else:
+            for offset in range(len(batch)):
+                yield start + offset, fitted.iloc[:, [offset]], transformed.iloc[:, [offset]], None
 
 
-def _map_candidates(nodes, n_jobs, *args):
-    """Score candidates in threads (LightGBM releases the GIL while training).
+def _map_candidates(nodes, n_jobs, train, valid, *args, batch_size=32):
+    """Prepare/deduplicate in order, then fit only unique nonconstant candidates.
 
-    Threads beat processes here: each early-stopped candidate model takes only
-    milliseconds, so process startup and data pickling would dominate.
+    A serial producer shares DAG computations and assigns deterministic duplicate
+    representatives. Threaded consumers fit single-threaded LightGBM models.
+    Joblib predispatch bounds outstanding column batches; the complete candidate
+    matrix is never materialized. All return slots preserve enumeration order.
     """
-    if n_jobs == 1 or len(nodes) < 2:
-        return _candidate_scores(nodes, *args)
-    chunks = [c for c in np.array_split(np.arange(len(nodes)), min(len(nodes), 4 * n_jobs)) if len(c)]
-    results = Parallel(n_jobs=n_jobs, prefer="threads")(
-        delayed(_candidate_scores)([nodes[i] for i in chunk], *args) for chunk in chunks)
-    return [item for chunk in results for item in chunk]
+    outcomes = [None] * len(nodes)
+    seen = set()
+
+    def prepared():
+        for index, column_train, column_valid, error in _prepared_columns(
+                nodes, train, valid, batch_size):
+            if error is not None:
+                outcomes[index] = ("error", None, error)
+            elif column_train.iloc[:, 0].nunique(dropna=False) <= 1:
+                outcomes[index] = ("constant", None, None)
+            else:
+                key = _deduplication_key(column_train.iloc[:, 0], column_valid.iloc[:, 0])
+                if key in seen:
+                    outcomes[index] = ("duplicate", key, None)
+                else:
+                    seen.add(key)
+                    yield index, key, column_train, column_valid
+
+    if n_jobs == 1:
+        scored = (_score_prepared(*item, args) for item in prepared())
+        for index, outcome in scored:
+            outcomes[index] = outcome
+    else:
+        scored = Parallel(n_jobs=n_jobs, prefer="threads", pre_dispatch=2 * n_jobs, batch_size=1)(
+            delayed(_score_prepared)(*item, args) for item in prepared())
+        for index, outcome in scored:
+            outcomes[index] = outcome
+    return outcomes
 
 
 class OpenFETransformer(TransformerMixin, BaseEstimator):
@@ -113,14 +146,19 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
     depend on ``n_jobs``. Shortlisted features are confirmed greedily: each is
     kept only if refitting the base model with it lowers validation loss. All statistical operators are
     refitted on the complete training set after selection, then frozen for test
-    batches. transform preserves original columns by default.
+    batches. transform preserves original columns by default. Candidates share
+    operand calculations in bounded candidate_batch_size batches; duplicates are
+    removed before model fitting. Numeric columns with fewer than 100 distinct
+    sub-training values are also offered as categorical ordinal views by default.
+    Set ordinal_features=() to disable inference, or provide explicit names.
     """
     def __init__(self, *, task="classification", n_features=10, max_order=1,
                  features_per_order=5, max_candidates=500, operators=None,
                  pruning_rounds=3, validation_size=0.25, baseline_rounds=100,
                  feature_boost_rounds=100, early_stopping_rounds=5, min_improvement=0.0,
                  baseline_params=None, boosting_params=None, keep_original=True,
-                 random_state=0, n_jobs=1, n_folds=5):
+                 random_state=0, n_jobs=1, n_folds=5, candidate_batch_size=32,
+                 ordinal_features=None):
         self.task = task
         self.n_features = n_features
         self.max_order = max_order
@@ -139,6 +177,8 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
         self.random_state = random_state
         self.n_jobs = n_jobs
         self.n_folds = n_folds
+        self.candidate_batch_size = candidate_batch_size
+        self.ordinal_features = ordinal_features
 
     def fit(self, X, y, *, X_valid=None, y_valid=None):
         _frame(X)
@@ -147,7 +187,7 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
             raise ValueError("task must be classification or regression")
         for name in ("n_features", "max_order", "features_per_order", "max_candidates",
                      "pruning_rounds", "baseline_rounds", "feature_boost_rounds", "n_jobs",
-                     "n_folds"):
+                     "n_folds", "candidate_batch_size"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"{name} must be a positive integer")
         if self.early_stopping_rounds is not None and (
@@ -191,6 +231,7 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
             if not np.isfinite(y_validation).all():
                 raise ValueError("validation targets must be finite")
         original = leaves(X)
+        ordinal = ordinal_views(train, self.ordinal_features)
         rng = np.random.default_rng(self.random_state)
         base_params = parameters(self.task, n_classes, self.random_state, self.n_jobs, self.baseline_params)
         boost_params = parameters(self.task, n_classes, self.random_state, self.n_jobs,
@@ -221,7 +262,7 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
             if len(selected) >= self.n_features:
                 break
             candidates, total = bounded_candidates(
-                generate_candidates(original + selected, order, operators), self.max_candidates, rng)
+                generate_candidates(original + ordinal + selected, order, operators), self.max_candidates, rng)
             record = {"order": order, "enumerated": total, "sampled": len(candidates), "pruning": []}
             history.append(record)
             if not candidates:
@@ -235,16 +276,14 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
                     y_train[train_rows], y_validation[valid_rows],
                     margins_train[train_rows], margins_valid[valid_rows],
                     candidate_params, self.feature_boost_rounds, self.task, n_classes,
-                    self.early_stopping_rounds)
-                scores, seen, errors, duplicates = [], set(), [], 0
+                    self.early_stopping_rounds, batch_size=self.candidate_batch_size)
+                scores, errors, duplicates = [], [], 0
                 for node, (status, key, value) in zip(candidates, outcomes):
                     if status == "error":
                         errors.append({"formula": node.formula, "error": value})
+                    elif status == "duplicate":
+                        duplicates += 1
                     elif status == "ok":
-                        if key in seen:  # identical values: keep the first candidate
-                            duplicates += 1
-                            continue
-                        seen.add(key)
                         scores.append((node, value))
                 scores.sort(key=lambda item: (-item[1], item[0].formula))
                 survivors = scores[:max(1, int(np.ceil(len(scores) / 2)))]
@@ -303,6 +342,7 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
         evaluator = FeatureEvaluator(original + best_selected)
         evaluator.fit_transform(X)  # Refit unsupervised mappings on all TRAINING rows.
         self.evaluator_ = evaluator
+        self.ordinal_features_ = tuple(node.inputs[0].column for node in ordinal)
         self.selected_features_ = best_selected
         self.feature_definitions_ = [{"name": node.name, "formula": node.formula, "order": node.order}
                                      for node in best_selected]
@@ -324,8 +364,12 @@ class OpenFETransformer(TransformerMixin, BaseEstimator):
         if set(X.columns) != set(self.feature_names_in_):
             raise ValueError("predictor columns must match training")
         ordered = X.loc[:, list(self.feature_names_in_)]
-        evaluated = self.evaluator_.transform(ordered)
-        generated = evaluated.loc[:, [node.name for node in self.selected_features_]]
+        # Replay only selected trees and their dependencies. Original columns
+        # are returned unchanged, so serializing/transforming all of them wastes
+        # work, particularly for wide categorical frames or identity fallback.
+        evaluator = FeatureEvaluator(self.selected_features_)
+        evaluator.state_ = self.evaluator_.state_
+        generated = evaluator.transform(ordered)
         # Preserve original values/dtypes rather than exposing internal category keys.
         return pd.concat([ordered.copy(deep=True), generated], axis=1) if self.keep_original else generated
 

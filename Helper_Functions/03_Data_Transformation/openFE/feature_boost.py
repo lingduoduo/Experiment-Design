@@ -76,7 +76,7 @@ def raw_predict(model, X, num_iteration=None):
 
 def cross_fitted_margins(X_train, y, X_valid, params, rounds, task, n_folds, random_state,
                          early_stopping_rounds=None):
-    """Baseline raw margins via cross-fitting (the paper's K-fold init scores).
+    """Baseline raw margins via cross-fitting to reduce in-sample overfitting.
 
     Each training row is predicted by the fold model that never saw it, and
     validation rows get the average of the same fold models, so both margins come
@@ -89,7 +89,7 @@ def cross_fitted_margins(X_train, y, X_valid, params, rounds, task, n_folds, ran
     (training rows only), so the baseline does not overfit and the validation
     rows stay untouched for comparing feature sets.
     """
-    folds = n_folds
+    folds = min(n_folds, len(X_train))
     if task == "classification":
         folds = min(folds, int(np.bincount(y).min()))
     if folds < 2:

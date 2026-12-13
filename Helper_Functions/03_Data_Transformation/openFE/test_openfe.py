@@ -14,13 +14,13 @@ if __package__:
     implementation = importlib.import_module(__package__ + ".openfe_transform")
     from .feature_boost import feature_boost, objective_loss, cross_fitted_margins, parameters
     from .openfe_transform import OpenFETransformer, OpenFEClassifier, OpenFERegressor, openfe_transform
-    from .operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves
+    from .operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves, ordinal_views
 else:
     import feature_boost as boosting
     import openfe_transform as implementation
     from feature_boost import feature_boost, objective_loss, cross_fitted_margins, parameters
     from openfe_transform import OpenFETransformer, OpenFEClassifier, OpenFERegressor, openfe_transform
-    from operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves
+    from operators import FeatureEvaluator, FeatureNode, bounded_candidates, generate_candidates, leaves, ordinal_views
 
 
 class OperatorTests(unittest.TestCase):
@@ -62,6 +62,53 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(len(sample), 7)
         self.assertEqual(total, 1000)
         self.assertTrue(any(index > 7 for index in sample))
+
+    def test_ordinal_views_offer_numeric_and_categorical_operations(self):
+        frame = pd.DataFrame({"age_band": [1, 2, 1, 2], "amount": [10., 20., 30., 40.]})
+        age, amount = leaves(frame)
+        views = ordinal_views(frame, ["age_band"])
+        self.assertEqual(views[0].order, 0)
+        self.assertEqual(views[0].kind, "categorical")
+        self.assertNotEqual(views[0].name, age.name)
+        candidates = list(generate_candidates([age, amount] + views, 1, ("group_mean", "multiply")))
+        grouped = FeatureNode("group_mean", (views[0], amount))
+        self.assertIn(grouped, candidates)
+        self.assertIn(FeatureNode("multiply", (age, amount)), candidates)
+        result = FeatureEvaluator([grouped]).fit_transform(frame)
+        np.testing.assert_allclose(result[grouped.name], [20, 30, 20, 30])
+        self.assertEqual(ordinal_views(frame, ()), [])
+        self.assertEqual(len(ordinal_views(frame)), 2)
+        with self.assertRaises(ValueError):
+            ordinal_views(frame, ["missing"])
+
+    def test_deduplication_precedes_correction_fitting_across_batches(self):
+        frame = pd.DataFrame({"a": [1., 2., 3., 4.], "copy": [1., 2., 3., 4.]})
+        nodes = [FeatureNode("abs", (node,)) for node in leaves(frame)]
+        y = np.array([0., 1., 0., 1.])
+        args = (y, y, np.zeros(4), np.zeros(4), {}, 2, "regression", 0, None)
+        outcomes = []
+        for workers in (1, 2):
+            with patch.object(implementation, "feature_boost", return_value=(0.1, np.array([1.0]))) as fit:
+                outcomes.append(implementation._map_candidates(
+                    nodes, workers, frame, frame, *args, batch_size=1))
+            self.assertEqual(fit.call_count, 1)
+            self.assertEqual([item[0] for item in outcomes[-1]], ["ok", "duplicate"])
+        self.assertEqual(outcomes[0], outcomes[1])
+
+    def test_preparation_shares_operands_and_isolates_bad_trees(self):
+        import importlib
+        operators = importlib.import_module(FeatureEvaluator.__module__)
+        frame = pd.DataFrame({"group": ["a", "a", "b"], "value": [1., 3., 10.]})
+        group, value = leaves(frame)
+        nodes = [FeatureNode(op, (group, value)) for op in ("group_mean", "group_std", "group_max")]
+        with patch.object(operators, "_category", wraps=operators._category) as encode:
+            prepared = list(implementation._prepared_columns(nodes, frame, frame, batch_size=3))
+        self.assertEqual(encode.call_count, 2)  # One shared operand per input frame.
+        self.assertTrue(all(item[3] is None for item in prepared))
+        prepared = list(implementation._prepared_columns(
+            nodes[:1] + [FeatureNode("invalid", (value,))], frame, frame, batch_size=2))
+        self.assertIsNone(prepared[0][3])
+        self.assertIn("unknown operator", prepared[1][3])
 
     def test_residual_and_numeric_frequency(self):
         frame = pd.DataFrame({"x": [1.25, -0.75, 2.0, 2.0, np.nan]})
@@ -160,7 +207,7 @@ class OpenFETests(unittest.TestCase):
         self.assertEqual(model.feature_engineer_.evaluator_.nodes[0].column, "x")
 
     def test_constant_candidates_fallback_and_input_validation(self):
-        X = pd.DataFrame({"x": np.ones(60), "y": np.ones(60)})
+        X = pd.DataFrame({"x": np.ones(60), "y": np.ones(60), "group": ["a", "b"] * 30})
         y = pd.Series([0, 1] * 30, name="label")
         model = self.engineer().fit(X, y)
         self.assertEqual(model.selected_features_, [])
@@ -177,6 +224,11 @@ class OpenFETests(unittest.TestCase):
         pd.testing.assert_frame_equal(Z_train, X)
         pd.testing.assert_frame_equal(Z_test, X.iloc[:2])
         self.assertEqual(fitted.get_feature_names_out().tolist(), X.columns.tolist())
+        # Identity fallback must not serialize unused original categories.
+        import importlib
+        operators = importlib.import_module(FeatureEvaluator.__module__)
+        with patch.object(operators, "_category", side_effect=AssertionError("unnecessary category encoding")):
+            pd.testing.assert_frame_equal(fitted.transform(X), X)
 
     def test_cross_fitted_margins(self):
         X = pd.DataFrame({"x": np.arange(60, dtype=float)})
@@ -199,6 +251,11 @@ class OpenFETests(unittest.TestCase):
         train, valid = cross_fitted_margins(X, X.x.to_numpy(), X.iloc[:3], parameters("regression", 0, 0, 1),
                                             3, "regression", 4, 0)
         self.assertEqual((train.shape, valid.shape), ((60,), (3,)))
+        with patch.object(boosting, "train_model", wraps=boosting.train_model) as fit:
+            train, valid = cross_fitted_margins(X.iloc[:3], X.x.to_numpy()[:3], X.iloc[:1],
+                parameters("regression", 0, 0, 1), 3, "regression", 5, 0)
+        self.assertEqual(fit.call_count, 3)  # Cap requested folds to available rows.
+        self.assertEqual((train.shape, valid.shape), ((3,), (1,)))
 
     def test_featureboost_early_stopping_scores_noise_near_zero(self):
         rng = np.random.default_rng(0)
@@ -218,7 +275,8 @@ class OpenFETests(unittest.TestCase):
         X = pd.DataFrame({"a": rng.normal(size=300), "b": rng.normal(size=300),
                           "g": rng.choice(["u", "v", "w"], 300)})
         y = pd.Series((X.a * X.b + (X.g == "u") > 0).astype(int), name="label")
-        fits = [OpenFETransformer(n_jobs=n, n_features=3, max_candidates=40, pruning_rounds=2,
+        fits = [OpenFETransformer(n_jobs=n, candidate_batch_size=1 if n == 2 else 32,
+                                  n_features=3, max_candidates=40, pruning_rounds=2,
                                   baseline_rounds=10, feature_boost_rounds=10).fit(X, y)
                 for n in (1, 2)]
         scores = [[item["loss_reduction"] for stage in f.history_[0]["pruning"] for item in stage["scores"]]
