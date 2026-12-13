@@ -27,13 +27,14 @@ ASSET = KnowledgeAsset("EXPERT_SIGN", "expert_opinion", "Sign agreement is deter
                        "Synthetic fixture definition", dimensions=("signals",), fields=("a", "b"))
 
 
-def action(code=CODE, source="EXPERT_SIGN", name="sign_product"):
+def action(code=CODE, source="EXPERT_SIGN", name="sign_product", inputs=("a", "b"), steps=None):
     return json.dumps({"tool": "register_feature", "arguments": {
         "name": name, "code": code, "knowledge_ids": [source],
         "explanation": "Product encodes agreement between signal signs.",
         "design_rationale": "The supplied expert definition motivates multiplying the signals.",
-        "computation_steps": ["Read a and b", "Multiply corresponding row values"],
-        "input_columns": ["a", "b"]}})
+        "computation_steps": steps or [f"Because {source} indicates sign agreement matters, we read the signals",
+                                       "Multiply corresponding row values"],
+        "input_columns": list(inputs)}})
 
 
 class KnowFeatTests(unittest.TestCase):
@@ -42,9 +43,11 @@ class KnowFeatTests(unittest.TestCase):
         self.y = pd.Series((self.X.a * self.X.b > 0).astype(int), name="target")
 
     def model(self, llm, **kwargs):
-        return KnowFeatClassifier(llm, knowledge=[ASSET], dimensions=("signals",), rounds=1,
-            budget_per_dimension=1, seeds=(42, 123), n_noise=20,
-            estimator=DecisionTreeClassifier(max_depth=1, random_state=0), timeout=20, **kwargs)
+        options = dict(knowledge=[ASSET], dimensions=("signals",), rounds=1, budget_per_dimension=1,
+                       seeds=(42, 123), n_noise=20, timeout=20,
+                       estimator=DecisionTreeClassifier(max_depth=1, random_state=0))
+        options.update(kwargs)
+        return KnowFeatClassifier(llm, **options)
 
     def test_explore_repair_verify_and_provenance_replay(self):
         responses = iter([json.dumps({"tool": "explore_data", "arguments": {"columns": ["a", "b"]}}),
@@ -95,10 +98,8 @@ class KnowFeatTests(unittest.TestCase):
         y = pd.Series(((X.s + X.t) > 1).astype(int), name="target")
         replies = []
         for name, column in (("weak", "s"), ("strong", "t")):
-            proposal = json.loads(action(name=name))
-            proposal["arguments"].update(code=f"def generate_feature(df):\n    return df['{column}']\n",
-                knowledge_ids=[f"schema:{column}"], input_columns=[column])
-            replies.append(json.dumps(proposal))
+            replies.append(action(f"def generate_feature(df):\n    return df['{column}']\n",
+                                  source=f"schema:{column}", name=name, inputs=(column,)))
         replies = iter(replies)
         def controlled_evaluator(train, *args, **kwargs):
             metrics, model, encoder = original_evaluator(train, *args, **kwargs)
@@ -188,6 +189,98 @@ class KnowFeatTests(unittest.TestCase):
                 self.X, self.y, task_description="Sign agreement")
         self.assertEqual(len(model.features_), 1)
         self.assertEqual(model.budget_history_[0]["importance_methods"], ["xgboost_treeshap"])
+
+    def _implementation(self):
+        import importlib
+        return importlib.import_module(KnowFeatClassifier.__module__)
+
+    def test_provenance_chain_and_field_grounding_are_enforced(self):
+        unreferenced = action(steps=["Read a and b", "Multiply them"])
+        responses = iter([unreferenced, action()])
+        prompts = []
+        def llm(text):
+            prompts.append(json.loads(text))
+            return next(responses)
+        model = self.model(llm).fit(self.X, self.y, task_description="Signs")
+        self.assertIn("missing ['EXPERT_SIGN']", prompts[1]["transcript"][-1]["result"]["error"])
+        self.assertEqual(len(model.features_), 1)  # repaired on the next step
+        # Citing schema:b while computing only from a is a provenance mismatch.
+        mismatch = action("def generate_feature(df):\n    return df['a'] * 2\n", source="schema:b", inputs=("a",))
+        rejected = self.model(lambda p: mismatch, max_repairs=0).fit(self.X, self.y, task_description="Signs")
+        self.assertEqual(rejected.features_, [])
+        self.assertIn("none of which are input_columns", rejected.history_[0]["error"])
+
+    def test_l3_requires_seed_majority_and_stops_early(self):
+        implementation = self._implementation()
+        original = implementation.fit_evaluator
+        fits = []
+        def one_lucky_seed(train, y_train, valid, y_valid, estimator, seed, threshold):
+            metrics, model, encoder = original(train, y_train, valid, y_valid, estimator, seed, threshold)
+            fits.append(seed)
+            # The candidate wins big on one seed and loses slightly on the rest:
+            # its MEAN improves, but a single lucky split should not be enough.
+            candidate = "sign_product" in train
+            metrics["roc_auc"] = (0.99 if seed == 42 else 0.49) if candidate else 0.5
+            return metrics, model, encoder
+        with patch.object(implementation, "fit_evaluator", side_effect=one_lucky_seed):
+            model = self.model(lambda p: action(), seeds=(42, 1, 2, 3, 4)).fit(
+                self.X, self.y, task_description="Signs")
+        report = model.provenance_[0]["verification"]["L3"][0]
+        # Under a mean-only rule this would pass: (0.99 + 4 * 0.49) / 5 = 0.59 > 0.5.
+        self.assertEqual(len(report["per_seed"]), 4)
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["early_stopped"])
+        self.assertEqual(report["required_seed_wins"], 3)
+        # 5 baseline fits, then the candidate stops after its 3rd losing seed (42 wins, 1-3 lose).
+        self.assertEqual(len(fits), 5 + 4)
+        self.assertEqual(model.features_, [])
+
+    def test_knowledge_cap_rotates_least_cited_assets(self):
+        assets = [KnowledgeAsset(f"EXP_{i}", "expert_opinion", f"Expert note {i} on a and b.", "fixture",
+                                 dimensions=("signals",), fields=("a", "b")) for i in range(4)]
+        prompts = []
+        def llm(text):
+            prompt = json.loads(text)
+            prompts.append(prompt)
+            first = prompt["knowledge"][0]["id"]
+            return action(f"def generate_feature(df):\n    return df['a'] * df['b'] + {len(prompts)}\n",
+                          source=first, name=f"f{len(prompts)}")
+        KnowFeatClassifier(llm, knowledge=assets, dimensions=("signals",), rounds=1, budget_per_dimension=3,
+                           seeds=(42,), n_noise=10, max_knowledge=2, timeout=20,
+                           estimator=DecisionTreeClassifier(max_depth=1)).fit(self.X, self.y, task_description="Signs")
+        injected = [[item["id"] for item in prompt["knowledge"]] for prompt in prompts]
+        self.assertTrue(all(len(ids) == 2 for ids in injected))
+        self.assertEqual(prompts[0]["knowledge_omitted"], 4)  # 4 experts + 2 schema assets, cap 2
+        self.assertEqual(injected[0], ["EXP_0", "EXP_1"])     # dimension-tagged first
+        self.assertEqual(injected[1], ["EXP_1", "EXP_2"])     # EXP_0 now cited: rotated out
+        self.assertEqual(injected[2], ["EXP_2", "EXP_3"])
+
+    def test_pool_duplicate_skips_l3_and_parallel_seeds_match(self):
+        implementation = self._implementation()
+        original = implementation.fit_evaluator
+        def no_gain(train, *args, **kwargs):
+            metrics, model, encoder = original(train, *args, **kwargs)
+            metrics["roc_auc"] = 0.5
+            return metrics, model, encoder
+        twin = "def generate_feature(df):\n    return df['b'] * df['a']\n"
+        replies = iter([action(), action(twin, name="twin")])
+        with patch.object(implementation, "fit_evaluator", side_effect=no_gain):
+            model = self.model(lambda p: next(replies), budget_per_dimension=2).fit(
+                self.X, self.y, task_description="Signs")
+        first, second = model.provenance_
+        self.assertEqual(len(first["verification"]["L3"]), 1)  # evaluated, pooled
+        self.assertEqual(second["verification"]["L2"]["reasons"], ["duplicate_of_pool"])
+        self.assertEqual(second["verification"]["L3"], [])      # no refit for the twin
+        fits = [self.model(lambda p: action(), seeds=(42, 123, 456), n_jobs=n).fit(
+                    self.X, self.y, task_description="Signs") for n in (1, 3)]
+        self.assertEqual(fits[0].best_metrics_, fits[1].best_metrics_)
+        self.assertEqual([f.name for f in fits[0].features_], [f.name for f in fits[1].features_])
+
+    def test_statistical_floors(self):
+        labels = np.random.default_rng(0).integers(0, 2, 20000)
+        thresholds = calibrate_thresholds(labels, 10, 0.95, np.random.default_rng(1))
+        self.assertGreaterEqual(thresholds["iv"], 0.005)
+        self.assertGreaterEqual(thresholds["ks"], 0.005)
 
 
 if __name__ == "__main__":

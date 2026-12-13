@@ -6,9 +6,12 @@ are recorded claims, not proof of domain validity or regulatory compliance.
 from __future__ import annotations
 
 import ast
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 
 import numpy as np
 import pandas as pd
@@ -56,6 +59,38 @@ def _fingerprint(code):
             and isinstance(function.body[0].value.value, str)):
         function.body.pop(0)
     return hashlib.sha256(ast.dump(tree, include_attributes=False).encode()).hexdigest()
+
+
+def _max_abs_correlation(values, others):
+    """Largest |Pearson| between a candidate and other candidates' full outputs."""
+    best = 0.
+    left = np.asarray(values, dtype=float)
+    for other in others:
+        right = np.asarray(other, dtype=float)
+        mask = np.isfinite(left) & np.isfinite(right)
+        if mask.sum() > 2 and np.std(left[mask]) > 0 and np.std(right[mask]) > 0:
+            best = max(best, float(abs(np.corrcoef(left[mask], right[mask])[0, 1])))
+    return best
+
+
+def _check_grounding(arguments, available, inputs):
+    """Enforce the paper's provenance chain on registration.
+
+    Every cited knowledge ID must appear in the reasoning chain (rationale or a
+    computation step: "Because <ID> indicates <insight>, we compute ..."), and a
+    cited asset that concerns specific fields must share at least one of them with
+    the feature's input columns. A violation is returned to the agent as an L1
+    repair error, like a code error.
+    """
+    chain = " ".join([arguments["design_rationale"], *arguments["computation_steps"]])
+    unreferenced = [key for key in arguments["knowledge_ids"] if key not in chain]
+    if unreferenced:
+        raise ValueError(f"reasoning chain must reference every cited knowledge ID; missing {unreferenced}. "
+                         "Write steps like 'Because <ID> indicates <insight>, we compute <transformation>'")
+    for key in arguments["knowledge_ids"]:
+        fields = available[key].fields
+        if fields and not set(fields) & set(inputs):
+            raise ValueError(f"cited asset {key} concerns fields {list(fields)}, none of which are input_columns")
 
 
 def _explore(X, columns, sample_rows):
@@ -108,7 +143,8 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                  scoring="roc_auc", positive_label=None, min_precision=0.9, decision_threshold=0.5,
                  min_improvement=0.0, estimator=None, sample_rows=0,
                  failure_memory=10, cross_examples=5, shap_rows=256,
-                 timeout=30., random_state=42):
+                 timeout=30., random_state=42, min_seed_win_rate=0.5,
+                 max_knowledge=40, n_jobs=1):
         self.llm = llm
         self.knowledge = knowledge
         self.knowledge_types = knowledge_types
@@ -138,6 +174,9 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
         self.shap_rows = shap_rows
         self.timeout = timeout
         self.random_state = random_state
+        self.min_seed_win_rate = min_seed_win_rate
+        self.max_knowledge = max_knowledge
+        self.n_jobs = n_jobs
 
     def fit(self, X, y, *, task_description):
         _frame(X)
@@ -151,7 +190,8 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
         if not isinstance(task_description, str) or not task_description.strip():
             raise ValueError("provide a nonempty task_description")
         for name in ("rounds", "budget_per_dimension", "min_budget", "patience", "max_features",
-                     "max_agent_steps", "n_noise", "failure_memory", "cross_examples", "shap_rows"):
+                     "max_agent_steps", "n_noise", "failure_memory", "cross_examples", "shap_rows",
+                     "n_jobs"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"{name} must be a positive integer")
         for name in ("max_repairs", "sample_rows"):
@@ -161,6 +201,11 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
             value = getattr(self, name)
             if isinstance(value, bool) or not np.isfinite(value) or not 0 < value <= 1:
                 raise ValueError(f"{name} must be in (0, 1]")
+        if (isinstance(self.min_seed_win_rate, bool) or not np.isfinite(self.min_seed_win_rate)
+                or not 0 <= self.min_seed_win_rate <= 1):
+            raise ValueError("min_seed_win_rate must be in [0, 1]")
+        if self.max_knowledge is not None and (type(self.max_knowledge) is not int or self.max_knowledge < 1):
+            raise ValueError("max_knowledge must be None or a positive integer")
         if not np.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("timeout must be positive and finite")
         if not np.isfinite(self.min_improvement) or self.min_improvement < 0:
@@ -209,21 +254,47 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                 result[candidate.artifact.name] = np.asarray(values)
             return result
 
-        def evaluate(candidates):
-            results, models = [], []
-            for fold, ((train_rows, valid_rows), seed) in enumerate(zip(splits, seeds)):
-                train, valid = feature_frame(candidates, fold, 0), feature_frame(candidates, fold, 1)
-                metrics, model, fitted_encoder = fit_evaluator(train, labels[train_rows], valid,
-                    labels[valid_rows], estimator, seed, self.decision_threshold)
-                results.append(metrics)
-                models.append((model, fitted_encoder, valid))
+        required_wins = math.ceil(self.min_seed_win_rate * len(seeds))
+
+        def fit_seed(candidates, fold):
+            train_rows, valid_rows = splits[fold]
+            train, valid = feature_frame(candidates, fold, 0), feature_frame(candidates, fold, 1)
+            metrics, model, fitted_encoder = fit_evaluator(train, labels[train_rows], valid,
+                labels[valid_rows], estimator, seeds[fold], self.decision_threshold)
+            return metrics, (model, fitted_encoder, valid)
+
+        def evaluate(candidates, reference=None):
+            """Fit every seed (n_jobs at a time, in threads). Against a reference
+            evaluation, stop as soon as too many seeds have failed to improve for
+            the seed-majority rule to be met: most candidates are rejected, and
+            L3 dominates runtime in the paper."""
+            results, models, wins, losses = [], [], 0, 0
+            for start in range(0, len(seeds), self.n_jobs):
+                folds = range(start, min(start + self.n_jobs, len(seeds)))
+                if self.n_jobs == 1:
+                    batch = [fit_seed(candidates, fold) for fold in folds]
+                else:
+                    with ThreadPoolExecutor(max_workers=self.n_jobs) as pool_:
+                        batch = list(pool_.map(lambda fold: fit_seed(candidates, fold), folds))
+                for fold, (metrics, fitted) in zip(folds, batch):
+                    results.append(metrics)
+                    models.append(fitted)
+                    if reference is not None:
+                        if metrics[self.scoring] > reference["per_seed"][fold][self.scoring]:
+                            wins += 1
+                        else:
+                            losses += 1
+                if reference is not None and losses > len(seeds) - required_wins:
+                    break
             means = {key: float(np.mean([r[key] for r in results])) for key in results[0]}
-            return {"metrics": means, "per_seed": results, "models": models}
+            return {"metrics": means, "per_seed": results, "models": models,
+                    "seed_wins": wins, "complete": len(results) == len(seeds)}
 
         baseline = current = evaluate(accepted)
 
         def improves(evaluation):
-            return (evaluation["metrics"][self.scoring] > current["metrics"][self.scoring] + self.min_improvement
+            return (evaluation["complete"] and evaluation["seed_wins"] >= required_wins
+                    and evaluation["metrics"][self.scoring] > current["metrics"][self.scoring] + self.min_improvement
                     and (self.scoring != "recall" or evaluation["metrics"]["precision"] >= self.min_precision))
 
         def remember(card, reason):
@@ -232,11 +303,13 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
 
         def model_check(candidate):
             candidate.last_against = tuple(c.artifact.name for c in accepted)
-            evaluation = evaluate(accepted + [candidate])
+            evaluation = evaluate(accepted + [candidate], reference=current)
             passed = improves(evaluation)
             report = {"passed": passed, "against": candidate.last_against,
                 "before": dict(current["metrics"]), "after": evaluation["metrics"],
-                "per_seed": evaluation["per_seed"], "seeds": seeds,
+                "per_seed": evaluation["per_seed"], "seeds": seeds[:len(evaluation["per_seed"])],
+                "seed_wins": evaluation["seed_wins"], "required_seed_wins": required_wins,
+                "early_stopped": not evaluation["complete"],
                 "delta": evaluation["metrics"][self.scoring] - current["metrics"][self.scoring]}
             candidate.artifact.provenance["verification"]["L3"].append(report)
             return passed, evaluation
@@ -258,6 +331,7 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
             inputs = tuple(arguments["input_columns"])
             if len(set(inputs)) != len(inputs) or not set(inputs).issubset(X.columns):
                 raise ValueError("input_columns must be unique raw predictor names")
+            _check_grounding(arguments, available, inputs)
             fingerprint = _fingerprint(code)
             if fingerprint in seen: raise ValueError("this program has already been evaluated")
             jobs = [(X.iloc[tr].loc[:, list(inputs)], X.iloc[va].loc[:, list(inputs)]) for tr, va in splits]
@@ -269,7 +343,7 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                 "explanation": arguments["explanation"], "design_rationale": arguments["design_rationale"],
                 "computation_steps": list(arguments["computation_steps"]), "input_columns": inputs,
                 "knowledge_ids": list(arguments["knowledge_ids"]),
-                "knowledge_assets": [available[key].snapshot() for key in arguments["knowledge_ids"]],
+                "knowledge_assets": [snapshots[key] for key in arguments["knowledge_ids"]],
                 "verification": {"L1": {"passed": True, "independent_frames": 2 * len(splits) + 1}, "L3": []},
                 "accepted": False,
                 "calibration": {"n_noise": self.n_noise, "quantile": self.noise_quantile,
@@ -280,28 +354,52 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                     "decision_threshold": self.decision_threshold}}
             artifact = FeatureArtifact(name, code, inputs, dimension, results[-1][2], card)
             candidate = _Candidate(artifact, results[-1][0], [(r[0], r[1]) for r in results[:-1]])
-            card["verification"]["L2"] = statistical_check(candidate.full, labels,
+            l2 = statistical_check(candidate.full, labels,
                 [c.full for c in accepted], thresholds, self.max_missing_rate, self.max_correlation)
+            if l2["passed"]:
+                # Different code, same values: skip the costly L3 refit of a pooled twin.
+                twins = [c.artifact.name for c in pool if _max_abs_correlation(candidate.full, [c.full]) >= 0.999]
+                if twins:
+                    l2.update(passed=False, reasons=["duplicate_of_pool"], duplicate_of=twins[0])
+            card["verification"]["L2"] = l2
             self.provenance_.append(card)
             return candidate
+
+        # Snapshots (with content hashes) are computed once, not on every agent step.
+        snapshots = {key: asset.snapshot() for key, asset in assets.items()}
+        order = {key: index for index, key in enumerate(assets)}
+
+        def knowledge_for(dimension):
+            """Assets injected for one agent slot. With more than max_knowledge
+            eligible assets, prefer those tagged for this dimension, then the least
+            cited so far, so successive slots rotate through the knowledge base
+            instead of resending all of it (prompt cost grows with every step)."""
+            keys = [key for key, asset in assets.items() if not asset.dimensions or dimension in asset.dimensions]
+            if self.max_knowledge is not None and len(keys) > self.max_knowledge:
+                cited = Counter(key for card in self.provenance_ for key in card["knowledge_ids"])
+                keys.sort(key=lambda key: (dimension not in assets[key].dimensions, cited[key], order[key]))
+                keys = keys[:self.max_knowledge]
+            return {key: assets[key] for key in keys}, len(keys)
 
         budgets = {dimension: self.budget_per_dimension for dimension in dimensions}
         budget_history, cross_context, idle = [], [], 0
         for round_index in range(self.rounds):
             before_count = len(accepted)
             for dimension, budget in budgets.items():
-                available = {key: asset for key, asset in assets.items()
-                             if not asset.dimensions or dimension in asset.dimensions}
-                if not available: continue
                 finished_dimension = False
                 for slot in range(budget):
                     if len(accepted) >= self.max_features: break
+                    available, _ = knowledge_for(dimension)
+                    if not available: break
+                    eligible = sum(1 for asset in assets.values()
+                                   if not asset.dimensions or dimension in asset.dimensions)
                     transcript, repairs = [], 0
                     for step in range(self.max_agent_steps):
                         prompt = {"method": "KnowFeat", "round": round_index, "dimension": dimension,
                             "slot": slot, "task_description": task_description,
                             "classes": [str(label) for label in class_labels], "positive_label": str(class_labels[1]),
-                            "knowledge": [asset.snapshot() for asset in available.values()],
+                            "knowledge": [snapshots[key] for key in available],
+                            "knowledge_omitted": eligible - len(available),
                             "columns": list(X.columns), "current_metrics": current["metrics"],
                             "statistical_thresholds": thresholds, "transcript": transcript,
                             "recent_failures": [f for f in failures if f["dimension"] == dimension][-self.failure_memory:],
@@ -310,7 +408,8 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                                 "register_feature": {"name": "new_feature", "code": "def generate_feature(df):\n    return df['a'] * df['b']",
                                 "knowledge_ids": ["schema:a"], "explanation": "Feature meaning",
                                 "design_rationale": "Brief justification tied to the cited assets",
-                                "computation_steps": ["Multiply the two signed signals"], "input_columns": ["a", "b"]},
+                                "computation_steps": ["Because schema:a indicates a signed signal, we compute its product with b"],
+                                "input_columns": ["a", "b"]},
                                 "finish": {}},
                             "instructions": "Return one JSON object with tool and arguments. Explore development "
                                 "predictors as needed, then register exactly one feature. Registration immediately "
@@ -322,7 +421,11 @@ class KnowFeatClassifier(ClassifierMixin, BaseEstimator):
                                 "pandas/NumPy expressions or training-fitted fe.frequency(series,key='unique') / "
                                 "fe.group_stat(groups,values,key='unique',statistic='mean') helpers. No imports, "
                                 "I/O, private attributes, nested functions, lambdas, or arbitrary calls. Use a finish "
-                                "tool call if no grounded new feature can be proposed. Repair L1 errors using feedback."}
+                                "tool call if no grounded new feature can be proposed. Repair L1 errors using feedback. "
+                                "Provenance is checked: every cited knowledge ID must appear in the reasoning chain, "
+                                "e.g. a step 'Because <ID> indicates <insight>, we compute <transformation>', and a "
+                                "cited asset about specific fields must share a field with input_columns. L3 accepts "
+                                "only features that improve the metric on a majority of evaluation seeds."}
                         text = self.llm(json.dumps(prompt, default=str))
                         arguments = {}
                         try:

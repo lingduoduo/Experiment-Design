@@ -138,14 +138,22 @@ arbitrary Python exploration environment. Then register one feature:
     "knowledge_ids": ["EXPERT_01"],
     "explanation": "Average amount relative to transaction volume.",
     "design_rationale": "Explain briefly how the supplied expert statement supports this design.",
-    "computation_steps": ["Read amount and transaction_count", "Replace zero denominators with missing", "Divide row-wise"],
+    "computation_steps": ["Because EXPERT_01 indicates average transaction size matters, we read amount and transaction_count", "Replace zero denominators with missing", "Divide row-wise"],
     "input_columns": ["amount", "transaction_count"]
   }
 }
 ```
 
 This is an illustrative response contract, not a factual risk claim. IDs must
-exist in the current prompt. The agent supplies a concise rationale and explicit
+exist in the current prompt.
+
+**Provenance is enforced, not just recorded.** Following the paper's reasoning
+format ("Step NN: Because [knowledge ID] indicates [insight], we compute
+[transformation]"), every cited ID must appear in `design_rationale` or a
+computation step. A cited asset that concerns specific `fields` (including every
+`schema:<column>` asset) must share at least one field with `input_columns`. For
+example, citing `schema:b` for code that reads only `a` is rejected. Violations
+come back to the agent as L1 repair errors, like code errors. The agent supplies a concise rationale and explicit
 computation steps, rather than a private reasoning trace. Registration immediately
 triggers verification; batch submissions and delayed unverified feature pools are
 not accepted. `{"tool": "finish"}` stops the current dimension for that round.
@@ -185,11 +193,24 @@ correlation with accepted generated features must be below `max_correlation=0.7`
 The paper's prose specifies 30% missingness; this implementation uses that value
 rather than the diagram's different threshold. L2 uses development labels only.
 
+A candidate whose full development output is a near-exact copy (|corr| ≥ 0.999)
+of a pooled candidate fails L2 as `duplicate_of_pool`. Different code with the
+same values would otherwise pay for a full L3 refit. IV and KS thresholds also
+have the reference configuration's floor of 0.005, so a large-sample noise
+quantile near zero cannot admit negligible signals.
+
 **L3: effectiveness.** The default evaluator is XGBoost with 200 trees, depth 6,
 and learning rate 0.1. Fixed stratified internal 80/20 splits use seeds
 `(42, 123, 456, 789, 2024)`. Candidate and current feature sets use the same rows
 and model seeds. Accept only a strictly positive mean AUC improvement beyond
-`min_improvement`.
+`min_improvement` that also wins on at least `min_seed_win_rate=0.5` of the seeds
+(3 of 5). This is stricter than the paper's mean-only rule, so a single lucky split
+cannot carry a candidate: one seed at +0.49 and four at −0.01 raise the mean but
+are rejected. Seeds are evaluated `n_jobs` at a time in threads. Evaluation stops
+as soon as the majority can no longer be reached, because most candidates fail and
+L3 is the dominant cost (41% of runtime in the paper). Reports record `seed_wins`,
+`required_seed_wins`, and `early_stopped`. Set `min_seed_win_rate=0` for the
+paper's mean-only rule.
 
 For a recall-oriented task, set `scoring="recall"`; mean recall must improve and
 mean precision must meet `min_precision=0.9` at `decision_threshold=0.5`.
@@ -209,7 +230,16 @@ no separate SHAP package is required. Mean absolute contributions are aggregated
 for accepted features in each dimension. Inverse-contribution weights redistribute
 the next round's fixed total budget, preserving `min_budget=1` per dimension.
 Largest-remainder rounding keeps the total exact. Top features propagate across
-dimensions as examples. Recent failures remain in prompts; repeated identical
+dimensions as examples.
+
+Knowledge snapshots and content hashes are computed once per fit. When a dimension
+has more than `max_knowledge=40` eligible assets (the paper's corpus has 309 court
+documents), each agent slot receives the 40 most relevant: assets tagged for that
+dimension first, then those cited least so far, then the original order. As
+features cite assets, later slots rotate through the rest of the knowledge base
+instead of resending all of it at every step. The prompt reports
+`knowledge_omitted`. Set `max_knowledge=None` to inject everything, as the paper
+does. Recent failures remain in prompts; repeated identical
 programs are not re-evaluated.
 
 You can supply another sklearn-compatible binary classifier via `estimator`.
@@ -273,3 +303,12 @@ From the parent transformation folder, run all method checks with:
 ```sh
 python -m unittest discover -v
 ```
+
+Offline tests use scripted agents, so no LLM is called. They cover:
+- exploration, repair, and provenance replay;
+- the enforced reasoning-chain and field-grounding checks;
+- L2 rejections, noise calibration with floors, and pool-duplicate skipping;
+- the L3 seed-majority rule with early rejection (a mean-only gain from one lucky seed is rejected);
+- forward selection, recall with a precision floor, and inverse-SHAP budgets;
+- knowledge-cap rotation by citation count, and identical results for any `n_jobs`;
+- sandbox restrictions, timeouts, and native XGBoost TreeSHAP.

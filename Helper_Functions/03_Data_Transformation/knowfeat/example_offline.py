@@ -24,7 +24,8 @@ class DemoAgent:
             "name": "sign_agreement", "code": "def generate_feature(df):\n    return df['a'] * df['b']\n",
             "knowledge_ids": ["EXPERT_SIGN"], "explanation": "A signed product measures sign agreement.",
             "design_rationale": "The supplied synthetic definition motivates this interaction.",
-            "computation_steps": ["Read the two numeric signals", "Multiply them row by row"],
+            "computation_steps": ["Because EXPERT_SIGN indicates a positive product means agreement, "
+                                  "we read the two numeric signals", "Multiply them row by row"],
             "input_columns": ["a", "b"]}})
 
 

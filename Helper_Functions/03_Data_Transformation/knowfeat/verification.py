@@ -31,13 +31,19 @@ def quality(values, y, bins=10):
     return {"iv": float(iv), "ks": float(ks), "missing_rate": missing_rate}
 
 
+MIN_THRESHOLDS = {"iv": 0.005, "ks": 0.005}
+
+
 def calibrate_thresholds(y, count, quantile, rng):
     results = []
     for index in range(count):
         values = (rng.normal(size=len(y)) if index % 3 == 0 else
                   rng.uniform(size=len(y)) if index % 3 == 1 else rng.integers(0, 2, len(y)))
         results.append(quality(values, y))
-    return {key: float(np.quantile([r[key] for r in results], quantile)) for key in ("iv", "ks")}
+    # Floors from the reference configuration: with very large samples the noise
+    # quantile can approach zero, admitting features with negligible signal.
+    return {key: max(float(np.quantile([r[key] for r in results], quantile)), MIN_THRESHOLDS[key])
+            for key in ("iv", "ks")}
 
 
 def statistical_check(values, y, accepted, thresholds, max_missing, max_correlation):
