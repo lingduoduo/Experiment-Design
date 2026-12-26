@@ -1,0 +1,10 @@
+# Separate Python 3.11 environment; Transformers/PEFT API, not the timesfm package.
+transformers==5.27.1
+peft==0.22.0
+accelerate==1.16.0
+torch>=2.6,<3
+numpy>=1.26.4,<3
+pandas>=2,<3
+pyarrow>=18,<28
+matplotlib>=3.8,<4
+ipykernel>=6,<7

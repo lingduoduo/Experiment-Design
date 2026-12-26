@@ -7,3 +7,4 @@ Helper_Functions/11_AutoML/artifacts/
 Helper_Functions/09_Time_Series/TimeSeriesFoundationModels/data/timesfm_temperature_anomaly.csv
 Helper_Functions/09_Time_Series/TimeSeriesFoundationModels/output/timesfm_anomaly_detection/
 Helper_Functions/09_Time_Series/TimeSeriesFoundationModels/output/timesfm_covariates/
+Helper_Functions/09_Time_Series/TimeSeriesFoundationModels/output/timesfm_lora/
