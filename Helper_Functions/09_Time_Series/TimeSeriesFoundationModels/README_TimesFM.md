@@ -16,6 +16,10 @@ Use **Python (TimesFM 3)** and install `requirements-timesfm3.txt` in a separate
 
 TimesFM 3.0 downloaded weights have a [separate non-commercial, non-production license](https://huggingface.co/google/timesfm-3.0-pytorch/blob/main/LICENSE). Checkpoint weights download on first load; generated CSV/JSON/PNG files go into `output/timesfm_covariates/`. Future target values are held out from inference and future traffic is excluded; prices/promotions are assumed known at the cutoff.
 
+## Promotion plans and long horizons (TimesFM 3)
+
+[08_timesfm_promotion_long_horizon.ipynb](08_timesfm_promotion_long_horizon.ipynb) borrows the scenarios in the [upstream promotion and synthetic curve demo](https://github.com/google-research/timesfm/blob/45fea6d91a83bdfdb15dfd536d6937c4d54d2568/timesfm3-usage/notebooks/promotion_and_synthetic_parity_demo.ipynb) and adds tests: no plan vs. correct vs. misdated promotion plans, zero to five past promotions, and 128-step forecasts against simple baselines. It uses the same **Python (TimesFM 3)** kernel as notebook 06 and the same non-commercial weights license. All data are synthetic, and it writes no files. Outputs are saved in the notebook.
+
 ## LoRA fine-tuning (TimesFM 2.5, Transformers + PEFT)
 
 [07_timesfm_lora_finetuning.ipynb](07_timesfm_lora_finetuning.ipynb) adapts the [upstream fine-tuning example](https://github.com/google-research/timesfm/blob/ea457bd17a31c7df4d392ceef30bcb170ae1272a/timesfm-forecasting/examples/finetuning/finetune_lora.py). Use **Python (TimesFM LoRA)** and `requirements-timesfm-lora.txt` in a separate Python 3.11 environment. It uses `TimesFm2_5ModelForPrediction` from Transformers and PEFT rather than either installed `timesfm` API.
